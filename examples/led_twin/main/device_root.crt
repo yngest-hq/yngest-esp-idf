@@ -1,0 +1,3 @@
+Optional fallback for the yngest device root.
+Normally the root comes from the yngest_cfg partition, so the same build runs on every board.
+To compile it in instead, replace this text with the PEM certificate the server prints at start.

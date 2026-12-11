@@ -1,0 +1,41 @@
+# Copyright 2026 The yngest Authors
+# SPDX-License-Identifier: CC0-1.0
+menu "led_twin example"
+
+    config LED_TWIN_LED_GPIO
+        int "LED GPIO"
+        default 2 if IDF_TARGET_ESP32
+        default 15 if IDF_TARGET_ESP32S2
+        default 8
+        help
+            GPIO of the LED. Classic ESP32 boards (DevKit V1, NodeMCU-32S) have a blue LED on GPIO2.
+            Boards with only an addressable RGB LED need a plain LED on this pin instead.
+
+    config LED_TWIN_LED_ACTIVE_LOW
+        bool "LED lights when the pin is low"
+        default n
+
+    config LED_TWIN_BUTTON_GPIO
+        int "Button GPIO (BOOT)"
+        default 9 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+        default 28 if IDF_TARGET_ESP32C5
+        default 0
+        help
+            The BOOT button. On the classic ESP32, -S2 and -S3 it wakes the board from deep sleep.
+            Where the chip cannot wake from that pin (BOOT on most -C boards), only the timer wakes it.
+
+    config LED_TWIN_BLINK_MS
+        int "How long to blink before sleeping, in milliseconds"
+        default 3000
+
+    config LED_TWIN_WIFI_SSID
+        string "Wi-Fi SSID (fallback)"
+        default ""
+        help
+            Used only when the yngest_cfg partition has no wifi_ssid.
+
+    config LED_TWIN_WIFI_PASSWORD
+        string "Wi-Fi password (fallback)"
+        default ""
+
+endmenu

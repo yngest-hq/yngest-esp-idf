@@ -1,0 +1,96 @@
+# Copyright 2026 The yngest Authors
+# SPDX-License-Identifier: Apache-2.0
+menu "yngest"
+
+    config YNGEST_MQTT_ENDPOINT
+        string "MQTT endpoint (fallback)"
+        default "mqtts://ingest.eu.yngest.com:8883"
+        help
+            Used only when the yngest_cfg partition has no mqtt_uri.
+
+    config YNGEST_DEVICE_ENDPOINT
+        string "Device endpoint for enrolment and renewal (fallback)"
+        default "https://device.eu.yngest.com"
+        help
+            Used only when the yngest_cfg partition has no device_uri.
+
+    config YNGEST_CLAIM_CODE
+        string "Claim code for the first boot (fallback)"
+        default ""
+        help
+            One-time code from device create. Prefer writing it into the yngest_cfg
+            partition, so the same build runs on every board. Ignored once enrolled.
+
+    config YNGEST_WAKE_INTERVAL_S
+        int "Expected wake interval in seconds"
+        default 300
+
+    config YNGEST_BOARD
+        string "Board name reported in the twin"
+        default ""
+        help
+            Optional, for example esp32-devkitc. Reported as reported.hardware.board next to
+            the chip, its revision and the flash size, so tools can tell the boards apart.
+
+    config YNGEST_CFG_PARTITION
+        string "Provisioning NVS partition"
+        default "yngest_cfg"
+        help
+            NVS partition with namespace "yngest" that holds mqtt_uri, device_uri,
+            claim_code, root_pem and fw_key. Written from the laptop, survives firmware updates.
+
+    config YNGEST_QUEUE_DEPTH
+        int "Readings kept until acknowledged"
+        range 4 64
+        default 16
+
+    config YNGEST_QUEUE_PAYLOAD_MAX
+        int "Largest reading in bytes"
+        range 32 1024
+        default 192
+
+    config YNGEST_DELTA_MAX
+        int "Largest twin delta in bytes"
+        range 256 8192
+        default 2048
+
+    config YNGEST_OTA
+        bool "Install signed firmware updates from desired.firmware"
+        default y
+        help
+            The device downloads the image yngest assigns into its passive OTA slot, checks
+            size, SHA-256, version and the signature with fw_key from yngest_cfg, switches and
+            restarts. The new image must connect on its first wake, or the device goes back to
+            the previous one. Needs two OTA slots in the partition table and, for the rollback
+            after a crash, CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE.
+
+    config YNGEST_OTA_TIMEOUT_S
+        int "Longest firmware download in seconds"
+        range 30 3600
+        default 300
+
+    config YNGEST_OTA_TRIES
+        int "Broken downloads of one image before the device reports failed"
+        range 1 20
+        default 3
+        help
+            A download that breaks off (Wi-Fi, server busy) is tried again on later wakes.
+            After this many the device reports update_state failed and waits for a new assign.
+
+    config YNGEST_SNTP_SERVER
+        string "SNTP server"
+        default "pool.ntp.org"
+
+    config YNGEST_SNTP_TIMEOUT_MS
+        int "SNTP wait in milliseconds"
+        default 10000
+
+    config YNGEST_BACKOFF_BASE_MS
+        int "Reconnect backoff base in milliseconds"
+        default 1000
+
+    config YNGEST_BACKOFF_CAP_MS
+        int "Reconnect backoff cap in milliseconds"
+        default 60000
+
+endmenu

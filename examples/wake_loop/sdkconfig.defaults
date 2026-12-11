@@ -1,0 +1,9 @@
+# A/B partitions so the first firmware has an update path, plus the yngest_cfg partition
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# A new image must connect on its first boot, or the bootloader goes back to the previous one
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Certificate dates are checked; the SDK sets the clock with SNTP before TLS
+CONFIG_MBEDTLS_HAVE_TIME_DATE=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

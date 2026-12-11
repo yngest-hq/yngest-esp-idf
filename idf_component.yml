@@ -1,0 +1,26 @@
+version: "0.1.0"
+description: "Alpha. yngest device SDK: per-device identity made on the chip, device twin, readings that survive deep sleep and backoff with jitter for sleeping ESP32 devices. API may still change."
+url: "https://yngest.com"
+repository: "https://github.com/yngest-hq/yngest-esp-idf.git"
+documentation: "https://github.com/yngest-hq/yngest-esp-idf#readme"
+issues: "https://github.com/yngest-hq/yngest-esp-idf/issues"
+license: "Apache-2.0"
+maintainers:
+  - "yngest <hello@yngest.com>"
+tags: [mqtt, tls, mtls, device-twin, provisioning, iot]
+targets: [esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6]
+dependencies:
+  idf: ">=5.3"
+# Examples: examples/led_twin and examples/wake_loop ship inside the package and the registry
+# lists everything under examples/ by itself. An `examples:` list is only for examples outside
+# that folder (the component manager skips the others and would upload an empty archive).
+files:
+  exclude:
+    - ".github/**"
+    - ".devcontainer/**"
+    - "**/build/**"
+    - "**/managed_components/**"
+    - "**/sdkconfig"
+    - "**/sdkconfig.old"
+    - "**/dependencies.lock"
+    - "AGENTS.md"

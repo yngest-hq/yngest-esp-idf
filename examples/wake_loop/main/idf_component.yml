@@ -1,0 +1,8 @@
+## The yngest component from the ESP Component Registry, for a project made with
+##   idf.py create-project-from-example "yngest/yngest^0.1.0:wake_loop"
+## Inside the SDK repository the example's CMakeLists.txt builds against the component in the
+## repository instead and does not read this file.
+dependencies:
+  idf: ">=5.3"
+  yngest/yngest:
+    version: "*"

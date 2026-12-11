@@ -1,0 +1,15 @@
+# Copyright 2026 The yngest Authors
+# SPDX-License-Identifier: CC0-1.0
+menu "wake_loop example"
+
+    config WAKE_LOOP_WIFI_SSID
+        string "Wi-Fi SSID (fallback)"
+        default ""
+        help
+            Used only when the yngest_cfg partition has no wifi_ssid.
+
+    config WAKE_LOOP_WIFI_PASSWORD
+        string "Wi-Fi password (fallback)"
+        default ""
+
+endmenu

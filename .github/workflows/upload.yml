@@ -1,0 +1,77 @@
+# Uploads the component to the ESP Component Registry as yngest/yngest.
+#
+# Production: push a tag that matches the version in idf_component.yml, for example v0.1.0.
+# Rehearsal: run the workflow by hand ("Run workflow"). By default it uploads to the staging
+# registry (components-staging.espressif.com), which does not touch the real registry.
+# "dry_run" lets the production registry validate the package without creating a version.
+#
+# Authentication: the repository secret IDF_COMPONENT_API_TOKEN (production) or
+# IDF_COMPONENT_STAGING_API_TOKEN (staging). If the secret is empty, the action falls back to
+# OIDC, which works once this repository is added as a trusted uploader of the namespace.
+name: upload
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      registry:
+        description: "Registry to upload to"
+        type: choice
+        options: [staging, production]
+        default: staging
+      dry_run:
+        description: "Validate only, do not create a version"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: upload-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check what may be uploaded
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REGISTRY: ${{ inputs.registry }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' idf_component.yml)
+          echo "manifest version: $version"
+          if [ "$EVENT" = "push" ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "Tag $REF_NAME does not match version $version in idf_component.yml" >&2
+            exit 1
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$REGISTRY" = "production" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "A real upload to the production registry only runs from a v* tag. Use dry_run, or push the tag." >&2
+            exit 1
+          fi
+
+      - name: Upload to the production registry
+        if: github.event_name == 'push' || inputs.registry == 'production'
+        uses: espressif/upload-components-ci-action@v2
+        with:
+          namespace: yngest
+          components: "yngest:."
+          api_token: ${{ secrets.IDF_COMPONENT_API_TOKEN }}
+          dry_run: ${{ inputs.dry_run && 'true' || '' }}
+
+      - name: Upload to the staging registry
+        if: github.event_name == 'workflow_dispatch' && inputs.registry == 'staging'
+        uses: espressif/upload-components-ci-action@v2
+        with:
+          namespace: yngest
+          components: "yngest:."
+          registry_url: https://components-staging.espressif.com
+          api_token: ${{ secrets.IDF_COMPONENT_STAGING_API_TOKEN }}
+          dry_run: ${{ inputs.dry_run && 'true' || '' }}

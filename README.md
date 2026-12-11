@@ -1,0 +1,285 @@
+# yngest for ESP-IDF
+
+Device SDK for [yngest](https://yngest.com): the secure link between your ESP32 and the software your agent built.
+
+It gives every device its own key and certificate, made on the chip, keeps a device twin so your app can read and change settings while the device sleeps, keeps readings across deep sleep until the server acknowledged them, renews its certificate on its own (and recovers it after the end date with a recovery key made on the chip), reconnects with backoff and jitter, and installs signed firmware updates into A/B partitions, going back to the previous firmware when a new one cannot connect.
+
+Every Wi-Fi ESP32: esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6. ESP-IDF 5.3 or newer. Tested on hardware: esp32. Built in CI for every release: the other six.
+
+## Install
+
+The component is published in the [ESP Component Registry](https://components.espressif.com) as `yngest/yngest`. Until it is listed there, clone this repository and build the examples in `examples/`: they use the component from the repository itself.
+
+Add it to your own project:
+
+```bash
+idf.py add-dependency "yngest/yngest^0.1.0"
+```
+
+That writes the dependency into `main/idf_component.yml`, and the next `idf.py build` downloads it. Then `#include "yngest.h"` in your code.
+
+Or start from an example, a complete project you can build right away:
+
+```bash
+idf.py create-project-from-example "yngest/yngest^0.1.0:led_twin"
+cd led_twin
+idf.py set-target esp32
+idf.py build
+```
+
+`wake_loop` works the same way. Inside a clone of this repository the examples use the component from the repository itself, so you can change both at once. What changed between versions: [CHANGELOG.md](CHANGELOG.md). Found a security problem: [SECURITY.md](SECURITY.md).
+
+New here? Do the [tutorial](#tutorial-an-esp32-whose-led-follows-the-twin) below: 30 minutes from a bare dev board to an LED you switch from your agent. Status: **Beta**, alpha of the component for the public beta (v0.1), API may still change. Questions, trouble or want help setting up? Write to hello@yngest.com.
+
+| Example | What it shows |
+|---|---|
+| [examples/led_twin](examples/led_twin) | The tutorial board: the LED follows the twin, the BOOT button sends a reading |
+| [examples/wake_loop](examples/wake_loop) | The bare reference loop for a sleeping sensor |
+
+## What the SDK does on every wake
+
+1. Sets the clock with SNTP before the first TLS connection and refuses to connect with a clock in 1970.
+2. On the first boot: makes an ECDSA P-256 key on the chip, sends only a certificate request with the one-time claim code, stores key and certificate in NVS. It also makes a second P-256 key, the recovery key, kept in NVS for the device's life and never rotated, and sends its public key with the enrolment (a device enrolled before it had one sends it with its next renewal).
+3. Inside the renewal window of its certificate: makes a new key on the chip and renews over HTTPS, authenticated with the current certificate. The new key and certificate are switched in power-safe; a failed renewal keeps the current certificate, which stays valid until its end date. If the certificate has already expired (the device was off or in storage past its end date), the SDK syncs the clock with SNTP and recovers instead: a new key and certificate over HTTPS without a client certificate, the request signed with the recovery key. A refused recovery is retried after a backoff with jitter; a device that was revoked cannot recover and needs a new claim code.
+4. Connects over MQTT with TLS and its client certificate, trusting only the private yngest device roots. Exponential backoff with full jitter.
+5. Subscribes to its twin delta, asks for it, hands it to your callback (a delta older than the version already applied is ignored), reports the applied version, firmware version, security posture, hardware (chip, revision, flash size and the optional board name from `CONFIG_YNGEST_BOARD`) and its wake interval, so yngest can tell asleep from overdue.
+6. Sends queued readings with `msg_id`, `ts` and `fw`, waits for every acknowledgement, keeps what was not acknowledged.
+7. Disconnects. If yngest asked for an early renewal (`renew_request` in the twin, for example when a key may have leaked), renews now, once per request id. The id is kept in NVS and reported back as `renewed_for` on the next wake, then yngest removes the request. The device never renews twice within 24 hours, waits as long as the server says when it answers `429`, and backs off with jitter after a failed renewal. The older `renew_early: true` counts as a request whose id is the twin version.
+8. If the twin assigned another firmware version (`desired.firmware`), installs it after the disconnect and restarts into it. See [Firmware updates](#firmware-updates).
+
+The twin keeps desired and reported at 8 KB each. For a one-off action (take a reading now, flash the LED), set a desired field to a fresh request id; the device runs it once and reports the same id back, which empties the delta. After a cold boot (power loss, reset) the SDK asks for the full desired state, because the app kept nothing it applied before; that answer also repeats one-off requests the device already ran, so keep the last handled id in NVS when an action must never run twice (the `led_twin` example does this for `identify_request`).
+
+## Firmware updates
+
+`firmware.upload` and `firmware.assign` (MCP, or the same over REST) put a signed image into the twin of the devices you choose as `desired.firmware`: version, download URL, size, SHA-256 and a signature. The SDK needs no code in your app for it:
+
+1. On the wake that sees `desired.firmware` with a version other than the running one, it reports `update_state: "downloading"`.
+2. After the disconnect it checks the signature over the SHA-256 with `fw_key` from the `yngest_cfg` partition, before it downloads anything. A device without `fw_key` installs nothing.
+3. It downloads the image from its device endpoint with its own certificate into the OTA slot it does not run from, and refuses an image whose size, SHA-256 or embedded version differ from `desired.firmware`. ESP-IDF then checks the image itself (chip, format, and the secure boot signature where secure boot is on).
+4. It switches the boot partition and restarts. The function `yngest_flush_and_disconnect()` does not return in that case.
+5. The new image must connect and get a twin answer on its first wake. Then it is marked valid and reports the new version. If that wake fails, the device goes back to the previous firmware at once; if the new image crashes or never gets that far, the bootloader goes back on the next reset.
+
+`reported.firmware.update_state` tells yngest where the device stands: `idle`, `downloading`, `failed` (bad signature, wrong SHA-256, expired URL, or three broken downloads) or `rolled_back`. `firmware.list` counts the devices per version from it. An image that failed or rolled back is remembered in NVS by its SHA-256 and not tried again on every wake: a rolled-back image never, a failed one when it is assigned again (a new URL).
+
+What your project needs:
+
+- Two OTA slots in the partition table and `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`. Both examples have them. The rollback setting lives in the bootloader, so flash the bootloader once with `idf.py flash` after turning it on.
+- The version in the image (`PROJECT_VER`, for the examples the file `version.txt`) is the version you upload with `firmware.upload`. Pass `fw_version = NULL` in `yngest_config_t` and the SDK reports exactly that version. Bump it for every build you upload.
+- `fw_key` in `yngest_cfg`: the public key from `signing_key.public_key_pem` in the answer of `firmware.list`. It is the same for every project and no secret. `yngest-provision -fw-key` writes it, or add the line yourself (step 5 of the tutorial).
+- Images up to 4 MB. The download URL is valid 7 days; a device asleep longer needs another `firmware.assign`.
+
+Turn updates off with `YNGEST_OTA` in menuconfig; the timeout (`YNGEST_OTA_TIMEOUT_S`) and the number of broken downloads before `failed` (`YNGEST_OTA_TRIES`) are there too.
+
+Key storage: a software key in NVS. With flash encryption and NVS encryption on, the posture reports `nvs_encrypted`, otherwise `nvs_plain`. Hardware-backed keys per chip follow.
+
+## Tutorial: an ESP32 whose LED follows the twin
+
+You flash a plain ESP32 dev board once. After that you never touch the firmware again to change what it does: you (or your agent) set `led` to `on`, `off` or `blink` in the device twin, and the board picks it up on its next wake, even though it spends most of its time in deep sleep. Pressing the BOOT button wakes it at once and sends a reading. Every reading lands as a row in your database.
+
+```
+ you / your agent                 yngest                         ESP32 on your desk
+ ──────────────────               ──────                         ──────────────────
+ twin.set_desired {led:"on"} ──▶  twin, desired v1  ──(next wake)──▶  LED on, reports led:"on"
+                                  messages table    ◀── reading ───  {"reason":"button","led":"on",...}
+```
+
+Tested on an ESP32-D0WD-V3 board of the "ESP32 DevKit V1 / NodeMCU-32S" kind (blue LED on GPIO2, BOOT and EN buttons, CH9102 USB chip) with ESP-IDF 5.5.1, with a Supabase project as the database. Other chips: see [step 9](#9-other-chips).
+
+### 1. What you need
+
+| What | Why |
+|---|---|
+| An ESP32 dev board with 4 MB flash and a USB cable **with data lines** | Many cheap cables only charge |
+| The USB driver of the board's USB chip | CH9102 / CH340 (WCH driver) or CP2102 (Silicon Labs driver). Windows 11 and macOS usually have them |
+| [ESP-IDF 5.3 or newer](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/) | Build and flash |
+| `pip install esptool esp-idf-nvs-partition-gen` | Write the provisioning partition (both ship with ESP-IDF too) |
+| A 2.4 GHz Wi-Fi | The ESP32 does not do 5 GHz (only the -C5 does). A dual-band router with one network name is fine |
+| A yngest project with a database route | Your agent sets it up: "Connect my ESP32 to my Supabase with yngest" |
+
+### 2. Find your chip and port
+
+Plug the board in. The port is `COMx` in the Windows Device Manager, `/dev/ttyUSB0` or `/dev/ttyACM0` on Linux, `/dev/cu.usbserial-*` or `/dev/cu.wchusbserial*` on macOS.
+
+```bash
+python -m esptool --port PORT flash_id
+```
+
+```
+Chip is ESP32-D0WD-V3 (revision v3.1)
+Features: WiFi, BT, Dual Core, 240MHz, VRef calibration in efuse, Coding Scheme None
+Detected flash size: 4MB
+```
+
+`ESP32-D0WD` is the classic ESP32, so the target is `esp32`. An `ESP32-C3` means `esp32c3`, and so on.
+
+If it says **`Wrong boot mode detected (0x13)! The chip needs to be in download mode`**, the board did not switch into download mode by itself. Hold **BOOT**, tap **EN** (or RST), release BOOT, and run the command again. You may need this for every flash on some boards.
+
+### 3. Build the firmware
+
+```bash
+cd examples/led_twin
+idf.py set-target esp32
+idf.py build
+```
+
+No clone of this repository? `idf.py create-project-from-example "yngest/yngest^0.1.0:led_twin"` gives you the same project in a folder `led_twin` (see [Install](#install)).
+
+The same build runs on every board of that chip: nothing about your Wi-Fi, your device or the server is compiled in. It all comes from the `yngest_cfg` partition in step 5.
+
+### 4. Get a claim code
+
+A claim code lets exactly one board enrol, once, within 7 days. Ask your agent:
+
+> Create a device "desk-led" in my yngest project, wake interval 30 seconds, and give me its claim code.
+
+It calls `device.create` (you confirm with your passkey) and gives you a `clm_...` code. Over REST it is `POST /v1/projects/{project_id}/devices` with `{"name":"desk-led","expected_wake_interval_s":30}`. The claim code is shown only in that answer.
+
+The same answer carries a `provisioning` block with everything else the board needs:
+
+- `root_pem`: the **device roots**, PEM certificates the board trusts, and nothing else: the current root and a reserve root, in one bundle. Keep both, so the board keeps working if yngest ever moves to the reserve root. The same roots for every region.
+- `mqtt_uri`: the MQTT endpoint, for example `mqtts://ingest.eu.yngest.com:8883`.
+- `device_uri`: the device endpoint for enrolment, for example `https://device.eu.yngest.com:8443`.
+
+They are public values, no secret. A new claim code (`device.claim_code`) comes with the same block. For firmware updates the board also needs `fw_key`, the public key that signs every image: ask your agent for `firmware.list` and save `signing_key.public_key_pem` from its answer as `fw-key.pem`. It is the same for every board. Only the Wi-Fi credentials come from you. If you run yngest yourself, the endpoints are those of your server, for example `mqtts://192.168.1.20:8883` and `https://192.168.1.20:8443`.
+
+### 5. Write the provisioning partition
+
+Make a folder outside your project (it will hold your Wi-Fi password, never commit it) with `root_pem` from the answer saved as `device-root.pem`, the signing key saved as `fw-key.pem` and this `yngest_cfg.csv` (`mqtt_uri`, `device_uri` and `claim_code` from the answer). Your agent can write both files for you:
+
+```
+key,type,encoding,value
+yngest,namespace,,
+mqtt_uri,data,string,mqtts://ingest.eu.yngest.com:8883
+device_uri,data,string,https://device.eu.yngest.com:8443
+claim_code,data,string,clm_...
+root_pem,file,string,device-root.pem
+fw_key,file,string,fw-key.pem
+wifi_ssid,data,string,My WiFi
+wifi_pass,data,string,my wifi password
+```
+
+Turn it into a 24 KB partition image:
+
+```bash
+python -m esp_idf_nvs_partition_gen generate yngest_cfg.csv yngest_cfg.bin 0x6000
+```
+
+### 6. Flash
+
+The first time, erase the whole chip, so no old data or old identity is left:
+
+```bash
+idf.py -p PORT erase-flash
+idf.py -p PORT flash
+python -m esptool --port PORT write_flash 0x12000 yngest_cfg.bin
+```
+
+Later you can rewrite only `yngest_cfg` (new Wi-Fi, new server) and the board keeps its identity, because key and certificate live in the separate `nvs` partition.
+
+### 7. Watch it enrol
+
+```bash
+idf.py -p PORT monitor        # Ctrl+] to leave
+```
+
+Press **EN** once. The first boot takes about 15 seconds, because the board makes its key and enrols:
+
+```
+I (580) led_twin: wake 1, reason power_on, LED off
+I (630) yngest: init, firmware 0.1.0, not enrolled yet, 0 readings queued
+I (1840) led_twin: Wi-Fi up, address 192.168.1.25
+I (13800) led_twin: reading: {"wake":1,"reason":"power_on","presses":0,"led":"off","rssi":-57,"uptime_ms":13804}
+I (13900) yngest: 1 readings sent and acknowledged
+I (13970) led_twin: LED off, sleeping for 30 s (press BOOT to wake now)
+```
+
+Every wake after that takes about 3 seconds. In your database (for Supabase: the SQL editor of your project):
+
+```sql
+select device_id, msg_id, ts, payload from yngest.messages order by ts desc limit 5;
+```
+
+```
+ device_id            | msg_id | ts                         | payload
+ dev_tmqvuoq7o8g464tb | 2      | 2026-11-24 18:24:06.409+00 | {"led": "off", "rssi": -54, "wake": 2, "reason": "timer", "presses": 0, "uptime_ms": 2902}
+ dev_tmqvuoq7o8g464tb | 1      | 2026-11-24 18:23:32.734+00 | {"led": "off", "rssi": -57, "wake": 1, "reason": "power_on", "presses": 0, "uptime_ms": 13804}
+```
+
+### 8. Change the LED through the twin
+
+Ask your agent:
+
+> Turn the LED of desk-led on.
+
+It calls `twin.set_desired` with `{"led":"on"}` (you confirm with your passkey). Over REST:
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/merge-patch+json" \
+  "$API/v1/projects/$PROJECT/devices/$DEVICE/twin/desired" -d '{"led":"on"}'
+```
+
+The board is asleep, so nothing happens yet. That is the point of the twin: yngest keeps the desired value, and the board fetches it when it wakes. Within 30 seconds:
+
+```
+I (3440) led_twin: desired: {"led":"on"}
+I (3450) led_twin: LED is now on
+```
+
+The LED stays on through deep sleep. Read the twin back (`twin.get`, or `GET .../twin`): `reported.led` is `"on"`, `reported.applied_version` equals the desired version, and `meta.status` says whether the board is awake or asleep. Then try:
+
+| Desired | The board |
+|---|---|
+| `{"led":"blink"}` | Blinks while it is awake (3 s per wake), dark while it sleeps |
+| `{"led":"off"}` | LED off |
+| `{"wake_interval_s":10}` | Wakes every 10 s (10 to 86400). Shorter means faster reaction and less battery |
+
+Too impatient for the next wake? **Press BOOT.** The board wakes at once, flashes twice, applies the new value and sends a reading with `"reason":"button"`. That is also your first uplink event: a button press that becomes a database row in about three seconds. Press only BOOT: holding BOOT while you tap EN puts the board into download mode, where it waits for a flasher and sends nothing until you tap EN alone.
+
+Tap EN (a reset) and the board forgets the LED state, because reset clears the memory that deep sleep keeps. On the next wake it reports `led: "off"`, finds `desired.led` still `"on"` and switches the LED back on. The twin, not the board, holds what you asked for.
+
+### 9. Other chips
+
+The example builds for every Wi-Fi ESP32. What differs is the board around the chip:
+
+| Target | LED | BOOT wakes from deep sleep | Chip temperature in the reading |
+|---|---|---|---|
+| esp32 | GPIO2 on most DevKit V1 / NodeMCU-32S boards | yes (GPIO0) | no (not supported in ESP-IDF 5) |
+| esp32s2 | depends on the board | yes (GPIO0) | yes, `chip_temp_c` |
+| esp32s3 | DevKitC has only an RGB LED (GPIO48): wire a plain LED | yes (GPIO0) | yes |
+| esp32c2, esp32c3, esp32c6 | DevKits have only an RGB LED (GPIO8): wire a plain LED | no (GPIO9), the timer wakes it | yes |
+| esp32c5 | wire a plain LED | no (GPIO28), the timer wakes it | yes |
+
+A plain LED: GPIO, 330 Ω resistor, LED, GND. Set the pins in `idf.py menuconfig`, menu "led_twin example". The chip temperature is the die, a few degrees above the room, but it moves with it.
+
+### 10. When it does not work
+
+| Symptom | Fix |
+|---|---|
+| `Wrong boot mode detected (0x13)` | Hold BOOT, tap EN, release BOOT, flash again |
+| The board went silent after you pressed BOOT and EN together | It waits in download mode: tap EN alone |
+| `msg_id` jumps, for example from 130 to 193, after a reset | By design: after a restart the SDK skips to a fresh block of ids, so an id is never used twice. No reading is lost |
+| Readings stop while the server is down | The board keeps up to 16 unacknowledged readings across deep sleep and sends them on the next wake that gets through |
+| No serial port at all | Data cable, and the CH9102/CH340 or CP2102 driver |
+| `no Wi-Fi` in the log | 2.4 GHz network, SSID and password spelled exactly in `yngest_cfg.csv` |
+| `clock not set and SNTP ... did not answer` | The network blocks NTP (UDP 123). Set another server with `YNGEST_SNTP_SERVER` in menuconfig |
+| Enrolment refused | The claim code was used or is older than 7 days: ask for a new one, write `yngest_cfg` again |
+| `transport error` or timeouts with your own server on a laptop | The laptop firewall must let in TCP 8883 and 8443 from the local network (on Windows, the Wi-Fi must be a *Private* network). Some VPN clients block the local network |
+| `no fw_key in the yngest_cfg partition` | Firmware updates need the signing key: add `fw_key` to `yngest_cfg.csv` (step 4), write the partition again |
+| `the image says version ..., desired.firmware says ...` | Upload the image with the version the build put in: `version.txt` (or `PROJECT_VER`) and `firmware.upload` must agree |
+| `update_state` is `rolled_back` | The new firmware did not connect on its first wake. Fix it, bump the version, upload and assign the new one |
+| `Detected boya flash chip but using generic driver` | Harmless |
+| The LED never lights | Your board has no LED on GPIO2: set the right pin in menuconfig or wire one |
+
+To start over with the same board: `idf.py erase-flash`, flash again, use a new claim code. The old device stays in your project until you delete it (`device.delete`) or block it (`device.revoke`).
+
+## Help
+
+yngest is in public beta: it works and it is still changing. Questions, trouble or want help setting up? Write to hello@yngest.com.
+
+## Trademarks
+
+Product and company names mentioned here are trademarks of their respective owners. yngest is not affiliated with or endorsed by them. They appear only to say what yngest works with, for example ESP32, ESP-IDF, Supabase, Postgres, Claude Code and Cursor.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The example code in `examples/` is CC0-1.0, so you can copy it into your own project without attribution. Contributions: [CONTRIBUTING.md](CONTRIBUTING.md), every commit signed off (DCO).
