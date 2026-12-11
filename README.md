@@ -112,7 +112,19 @@ Detected flash size: 4MB
 
 `ESP32-D0WD` is the classic ESP32, so the target is `esp32`. An `ESP32-C3` means `esp32c3`, and so on.
 
-If it says **`Wrong boot mode detected (0x13)! The chip needs to be in download mode`**, the board did not switch into download mode by itself. Hold **BOOT**, tap **EN** (or RST), release BOOT, and run the command again. You may need this for every flash on some boards.
+If it says **`Wrong boot mode detected (0x13)! The chip needs to be in download mode`**, your board does not switch into download mode by itself, which is common with CH9102 boards. Put it into download mode by hand **before** you start esptool, and tell esptool not to reset it:
+
+1. Hold **BOOT**.
+2. Press and release **EN** (or RST).
+3. Release **BOOT**.
+
+The board now waits for a flasher (a serial monitor shows `waiting for download`). Then run the command with `--before no_reset`:
+
+```bash
+python -m esptool --port PORT --before no_reset flash_id
+```
+
+Every flash in this tutorial on such a board works the same way: download mode first, then esptool with `--before no_reset`.
 
 ### 3. Build the firmware
 
@@ -166,13 +178,20 @@ python -m esp_idf_nvs_partition_gen generate yngest_cfg.csv yngest_cfg.bin 0x600
 
 ### 6. Flash
 
-The first time, erase the whole chip, so no old data or old identity is left:
+The first time, erase the whole chip, so no old data or old identity is left, and write everything in one go: bootloader, partition table, app and your `yngest_cfg`. From the `led_twin` folder, with `CFG` the folder of step 5:
 
 ```bash
-idf.py -p PORT erase-flash
-idf.py -p PORT flash
-python -m esptool --port PORT write_flash 0x12000 yngest_cfg.bin
+python -m esptool --chip esp32 --port PORT -b 460800 write_flash --erase-all \
+  0x1000 build/bootloader/bootloader.bin \
+  0x8000 build/partition_table/partition-table.bin \
+  0xf000 build/ota_data_initial.bin \
+  0x20000 build/yngest_led_twin.bin \
+  0x12000 CFG/yngest_cfg.bin
 ```
+
+Your board needed download mode by hand in step 2? Do that first (hold BOOT, press and release EN, release BOOT) and add `--before no_reset` after `-b 460800`. One command means you need download mode only once. Every hash ends in `Hash of data verified.`, then esptool resets the board.
+
+Other chips use other bootloader offsets: the end of `idf.py build` prints the esptool command for your target; add `0x12000 CFG/yngest_cfg.bin` and `--erase-all` to it.
 
 Later you can rewrite only `yngest_cfg` (new Wi-Fi, new server) and the board keeps its identity, because key and certificate live in the separate `nvs` partition.
 
@@ -255,7 +274,8 @@ A plain LED: GPIO, 330 Ω resistor, LED, GND. Set the pins in `idf.py menuconfig
 
 | Symptom | Fix |
 |---|---|
-| `Wrong boot mode detected (0x13)` | Hold BOOT, tap EN, release BOOT, flash again |
+| `Wrong boot mode detected (0x13)` | Hold BOOT, press and release EN, release BOOT, then run esptool with `--before no_reset` |
+| esptool waits for minutes and never connects | The board is not in download mode, or esptool's own reset pulled it out again. Download mode by hand first, then `--before no_reset` |
 | The board went silent after you pressed BOOT and EN together | It waits in download mode: tap EN alone |
 | `msg_id` jumps, for example from 130 to 193, after a reset | By design: after a restart the SDK skips to a fresh block of ids, so an id is never used twice. No reading is lost |
 | Readings stop while the server is down | The board keeps up to 16 unacknowledged readings across deep sleep and sends them on the next wake that gets through |
