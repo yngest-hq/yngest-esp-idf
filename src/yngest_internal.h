@@ -54,6 +54,57 @@ int64_t yngest_now_ms(void);
 /* Full jitter: a random wait between 0 and min(cap, base * 2^attempt) milliseconds. */
 uint32_t yngest_backoff_ms(uint32_t attempt, uint32_t base_ms, uint32_t cap_ms);
 
+/* Forget key, certificate and the renewal state of the current device id, so the next wake
+ * enrols again with the claim code in yngest_cfg. The recovery key stays (it belongs to the
+ * chip) and is registered again with that enrolment. */
+void yngest_identity_erase(void);
+
+/* ---------- refused by yngest (yngest_refusal.c) ---------- */
+
+#define YNGEST_REFUSED_BACKOFF_MIN_S 3600u
+#define YNGEST_REFUSED_BACKOFF_MAX_S (24u * 3600u)
+
+/* Kept in NVS, so a power loss does not reset it. */
+typedef struct {
+    uint8_t refusals;       /* refused connections in a row since the last accepted one */
+    uint8_t refused;        /* in the refused state */
+    uint8_t level;          /* backoff doublings in the refused state */
+    uint8_t recovery_tried; /* the one recovery attempt is used up */
+    uint32_t cfg_hash;      /* the claim code the device had when it was refused */
+    int64_t not_before;     /* Unix seconds: in the refused state, no connection before */
+} yngest_refusal_t;
+
+typedef enum {
+    YNGEST_REFUSAL_NEXT_WAKE = 0, /* first refusal: no more tries in this wake */
+    YNGEST_REFUSAL_RECOVER,       /* second in a row: try the recovery key once */
+    YNGEST_REFUSAL_REFUSED,       /* in the refused state: back off */
+} yngest_refusal_step_t;
+
+/* 1 hour, doubling per level, at most 24 hours. */
+uint32_t yngest_refused_backoff_s(uint32_t level);
+/* A connection was refused (CONNACK 4 or 5). rnd is any random number, for the jitter. */
+yngest_refusal_step_t yngest_refusal_on_refused(yngest_refusal_t *r, int64_t now, uint32_t cfg_hash, uint32_t rnd);
+/* The recovery did not help: enter the refused state. */
+void yngest_refusal_enter(yngest_refusal_t *r, int64_t now, uint32_t cfg_hash, uint32_t rnd);
+/* The recovery gave the device a new certificate. */
+void yngest_refusal_on_recovered(yngest_refusal_t *r);
+/* A connection was accepted: everything is forgotten. True when something changed. */
+bool yngest_refusal_on_accepted(yngest_refusal_t *r);
+/* Seconds until the next connection attempt, 0 when one may run now. */
+int64_t yngest_refusal_wait_s(const yngest_refusal_t *r, int64_t now);
+/* True in the refused state when yngest_cfg now holds another claim code. */
+bool yngest_refusal_new_cfg(const yngest_refusal_t *r, uint32_t cfg_hash);
+uint32_t yngest_refusal_hash(const char *claim_code);
+
+/* ---------- wake guard (yngest_guard.c) ---------- */
+
+/* Give a running guard this many seconds from now, for work that takes longer than a wake. Does
+ * nothing when the app did not start the guard. */
+void yngest_guard_extend(uint32_t seconds);
+/* How long the device sleeps when the guard ends a wake: the last wake interval, 0 keeps it. Kept
+ * over deep sleep, so a hang before yngest_init() sleeps that long too. */
+void yngest_guard_interval(uint32_t seconds);
+
 /* ---------- firmware updates (yngest_ota.c) ---------- */
 
 struct cJSON;

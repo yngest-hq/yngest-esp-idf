@@ -1,19 +1,19 @@
 # yngest for ESP-IDF
 
-Device SDK for [yngest](https://yngest.com): the secure link between your ESP32 and the software your agent built.
+yngest aims to make secure IoT development easy for AI agents. Agents already build the app, the database and the website. Once a physical device is part of the product, they also need the parts that are easy to leave out and hard to add later: an identity for every device, certificates that renew, signed updates, and a connection that keeps working for years in the field.
 
-It gives every device its own key and certificate, made on the chip, keeps a device twin so your app can read and change settings while the device sleeps, keeps readings across deep sleep until the server acknowledged them, renews its certificate on its own (and recovers it after the end date with a recovery key made on the chip), reconnects with backoff and jitter, and installs signed firmware updates into A/B partitions, going back to the previous firmware when a new one cannot connect.
+yngest puts these parts into one service between your devices and your own database. Your agent sets it up through MCP, and you approve every device action with your passkey. Each device makes its own key on the chip and gets its own certificate. A device twin carries settings to a device that sleeps, a buffer takes the peaks before they reach your database, and signed firmware updates arrive over the air. Your data lands in your own database; yngest holds it only briefly on the way.
+
+This component is the device side of [yngest](https://yngest.com) for ESP-IDF: the secure link between your ESP32 and the software your agent built. It gives every device its own key and certificate, made on the chip, keeps a device twin so your app can read and change settings while the device sleeps, keeps readings across deep sleep until the server acknowledged them, renews its certificate on its own (and recovers it after the end date with a recovery key made on the chip), reconnects with backoff and jitter, and installs signed firmware updates into A/B partitions, going back to the previous firmware when a new one cannot connect.
 
 Every Wi-Fi ESP32: esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6. ESP-IDF 5.3 or newer. Tested on hardware: esp32. Built in CI for every release: the other six.
 
 ## Install
 
-The component is published in the [ESP Component Registry](https://components.espressif.com) as `yngest/yngest`. Until it is listed there, clone this repository and build the examples in `examples/`: they use the component from the repository itself.
-
-Add it to your own project:
+The component is published in the ESP Component Registry as [`yngest/yngest`](https://components.espressif.com/components/yngest/yngest). Add it to your own project:
 
 ```bash
-idf.py add-dependency "yngest/yngest^0.1.0"
+idf.py add-dependency "yngest/yngest^0.1.1"
 ```
 
 That writes the dependency into `main/idf_component.yml`, and the next `idf.py build` downloads it. Then `#include "yngest.h"` in your code.
@@ -21,7 +21,7 @@ That writes the dependency into `main/idf_component.yml`, and the next `idf.py b
 Or start from an example, a complete project you can build right away:
 
 ```bash
-idf.py create-project-from-example "yngest/yngest^0.1.0:led_twin"
+idf.py create-project-from-example "yngest/yngest^0.1.1:led_twin"
 cd led_twin
 idf.py set-target esp32
 idf.py build
@@ -38,16 +38,28 @@ New here? Do the [tutorial](#tutorial-an-esp32-whose-led-follows-the-twin) below
 
 ## What the SDK does on every wake
 
-1. Sets the clock with SNTP before the first TLS connection and refuses to connect with a clock in 1970.
+1. Sets the clock with SNTP before the first TLS connection and refuses to connect with a clock in 1970. Syncs it again every hour (`CONFIG_YNGEST_SNTP_INTERVAL_S`), because the clock that runs in deep sleep can be off by more than 1 %, over 15 minutes a day.
 2. On the first boot: makes an ECDSA P-256 key on the chip, sends only a certificate request with the one-time claim code, stores key and certificate in NVS. It also makes a second P-256 key, the recovery key, kept in NVS for the device's life and never rotated, and sends its public key with the enrolment (a device enrolled before it had one sends it with its next renewal).
 3. Inside the renewal window of its certificate: makes a new key on the chip and renews over HTTPS, authenticated with the current certificate. The new key and certificate are switched in power-safe; a failed renewal keeps the current certificate, which stays valid until its end date. If the certificate has already expired (the device was off or in storage past its end date), the SDK syncs the clock with SNTP and recovers instead: a new key and certificate over HTTPS without a client certificate, the request signed with the recovery key. A refused recovery is retried after a backoff with jitter; a device that was revoked cannot recover and needs a new claim code.
-4. Connects over MQTT with TLS and its client certificate, trusting only the private yngest device roots. Exponential backoff with full jitter.
+4. Connects over MQTT with TLS and its client certificate, trusting only the private yngest device roots. Exponential backoff with full jitter. If yngest refuses the certificate (MQTT CONNACK 4 or 5: the device was revoked or deleted), the wake stops at once with `ESP_ERR_NOT_ALLOWED` instead of retrying. After a second refusal in a row the SDK tries the recovery key once; if that is refused too, the device enters the refused state: `yngest_refused()` is true, the queued readings are dropped, `yngest_send()` queues nothing, and the device tries to connect only after 1 hour, then 2, 4, up to once every 24 hours, kept in NVS across deep sleep and power loss. Your app gets `YNGEST_EVENT_REFUSED` through `yngest_on_event()` and can check `yngest_refused_wait_s()` before starting Wi-Fi and sleep that long (both examples do; `led_twin` flashes three times). Any accepted connection ends the state; so does a new claim code in `yngest_cfg` (the board then enrols as a new device) or erasing the flash.
 5. Subscribes to its twin delta, asks for it, hands it to your callback (a delta older than the version already applied is ignored), reports the applied version, firmware version, security posture, hardware (chip, revision, flash size and the optional board name from `CONFIG_YNGEST_BOARD`) and its wake interval, so yngest can tell asleep from overdue.
 6. Sends queued readings with `msg_id`, `ts` and `fw`, waits for every acknowledgement, keeps what was not acknowledged.
 7. Disconnects. If yngest asked for an early renewal (`renew_request` in the twin, for example when a key may have leaked), renews now, once per request id. The id is kept in NVS and reported back as `renewed_for` on the next wake, then yngest removes the request. The device never renews twice within 24 hours, waits as long as the server says when it answers `429`, and backs off with jitter after a failed renewal. The older `renew_early: true` counts as a request whose id is the twin version.
 8. If the twin assigned another firmware version (`desired.firmware`), installs it after the disconnect and restarts into it. See [Firmware updates](#firmware-updates).
 
 The twin keeps desired and reported at 8 KB each. For a one-off action (take a reading now, flash the LED), set a desired field to a fresh request id; the device runs it once and reports the same id back, which empties the delta. After a cold boot (power loss, reset) the SDK asks for the full desired state, because the app kept nothing it applied before; that answer also repeats one-off requests the device already ran, so keep the last handled id in NVS when an action must never run twice (the `led_twin` example does this for `identify_request`).
+
+## Running for years without a reset button
+
+A device in the field has nobody to press its reset button. Make the wake guard the first line of `app_main()`:
+
+```c
+ESP_ERROR_CHECK(yngest_guard_start(150)); /* no wake takes longer than 150 s */
+```
+
+If a wake hangs, in the SDK, in ESP-IDF or in your own code, the device goes to deep sleep at the deadline for one wake interval and starts over, with its queued readings. Should even that fail, for example with interrupts off, the RTC watchdog resets the chip 30 s later. Choose a time well above a slow wake (Wi-Fi, clock, TLS and an enrolment on the first boot); a firmware update gets its own time on top. `yngest_guard_trips()` counts the wakes the guard ended since power on: report it, above 0 something hangs. A device that never sleeps calls `yngest_guard_start()` again in its main loop.
+
+Also worth doing in your app: after an error, sleep and try again on the next wake instead of `ESP_ERROR_CHECK`, which restarts at once and can loop until the battery is empty, and send `esp_reset_reason()` with your first reading, so a brown-out or a crash shows in your data. `CONFIG_ESP_TASK_WDT_PANIC=y` turns a blocked CPU into a restart; the brown-out detector is on by default.
 
 ## Firmware updates
 
@@ -134,7 +146,7 @@ idf.py set-target esp32
 idf.py build
 ```
 
-No clone of this repository? `idf.py create-project-from-example "yngest/yngest^0.1.0:led_twin"` gives you the same project in a folder `led_twin` (see [Install](#install)).
+No clone of this repository? `idf.py create-project-from-example "yngest/yngest^0.1.1:led_twin"` gives you the same project in a folder `led_twin` (see [Install](#install)).
 
 The same build runs on every board of that chip: nothing about your Wi-Fi, your device or the server is compiled in. It all comes from the `yngest_cfg` partition in step 5.
 
@@ -287,6 +299,8 @@ A plain LED: GPIO, 330 Ω resistor, LED, GND. Set the pins in `idf.py menuconfig
 | `no fw_key in the yngest_cfg partition` | Firmware updates need the signing key: add `fw_key` to `yngest_cfg.csv` (step 4), write the partition again |
 | `the image says version ..., desired.firmware says ...` | Upload the image with the version the build put in: `version.txt` (or `PROJECT_VER`) and `firmware.upload` must agree |
 | `update_state` is `rolled_back` | The new firmware did not connect on its first wake. Fix it, bump the version, upload and assign the new one |
+| `yngest refuses dev_... (revoked or deleted)`, the LED flashes three times when the board wakes | The device was revoked (`device.revoke`) or deleted. It stays quiet and tries once an hour, up to once a day. To use the board again, create a new device and flash a `yngest_cfg` with its claim code: the board notices the new claim code and enrols as the new device |
+| `still awake at the deadline, the app hangs` | The wake guard ended a wake that hung; the board sleeps and starts over. The last log lines before it show where. Is the wake only slow, give `yngest_guard_start()` more time |
 | `Detected boya flash chip but using generic driver` | Harmless |
 | The LED never lights | Your board has no LED on GPIO2: set the right pin in menuconfig or wire one |
 

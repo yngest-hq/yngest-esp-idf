@@ -108,6 +108,27 @@ static void led_ack(void)
     led_show((led_mode_t)s_led);
 }
 
+/* Three short flashes: "yngest refuses this board" (revoked or deleted). Shown on each wake
+ * while the board is refused (it then sleeps until the next try); a new claim code or erasing
+ * the flash ends it. */
+static void led_error(void)
+{
+    led_show(LED_OFF);
+    for (int i = 0; i < 3; i++) {
+        led_level(true);
+        vTaskDelay(pdMS_TO_TICKS(60));
+        led_level(false);
+        vTaskDelay(pdMS_TO_TICKS(140));
+    }
+}
+
+static void on_event(yngest_event_t event, void *ctx)
+{
+    if (event == YNGEST_EVENT_REFUSED) {
+        led_error();
+    }
+}
+
 /* ---------- desired twin ---------- */
 
 static bool parse_led(const cJSON *v, led_mode_t *out)
@@ -337,6 +358,10 @@ static void build_reading(char *out, size_t len, const char *reason)
 static void sleep_now(void)
 {
     uint32_t s = s_interval_s ? s_interval_s : CONFIG_YNGEST_WAKE_INTERVAL_S;
+    uint32_t refused_wait = yngest_refused_wait_s();
+    if (refused_wait > 0) {
+        s = refused_wait; /* refused: no point waking before the next try is due; BOOT still wakes it */
+    }
     led_show(s_led == LED_ON ? LED_ON : LED_OFF); /* blink has no task in deep sleep: the LED goes dark */
     gpio_hold_en(LED_GPIO);
 #if SOC_GPIO_SUPPORT_HOLD_IO_IN_DSLP && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
@@ -358,6 +383,8 @@ static void sleep_now(void)
 
 void app_main(void)
 {
+    /* A wake that hangs ends after 150 s at the latest, so the board never waits for a reset. */
+    ESP_ERROR_CHECK(yngest_guard_start(150));
     s_wakes++;
     const char *reason = wake_reason();
     if (strcmp(reason, "button") == 0) {
@@ -397,6 +424,16 @@ void app_main(void)
         sleep_now();
     }
     yngest_on_desired(on_desired, NULL);
+    yngest_on_event(on_event, NULL);
+
+    /* Refused by yngest and the next try is not due: no Wi-Fi, no reading, back to sleep. */
+    uint32_t refused_wait = yngest_refused_wait_s();
+    if (refused_wait > 0) {
+        ESP_LOGW(TAG, "this board is refused by yngest (revoked?): next try in %u s. Flash a new yngest_cfg to start over",
+                 (unsigned)refused_wait);
+        led_error();
+        sleep_now();
+    }
 
     if (!wifi_connect(20000)) {
         ESP_LOGW(TAG, "no Wi-Fi, %u readings stay queued", (unsigned)yngest_queued());
@@ -413,7 +450,9 @@ void app_main(void)
     char reading[CONFIG_YNGEST_QUEUE_PAYLOAD_MAX];
     build_reading(reading, sizeof(reading), reason);
     ESP_LOGI(TAG, "reading: %s", reading);
-    if (yngest_send(reading) != ESP_OK) {
+    if (yngest_refused()) {
+        ESP_LOGW(TAG, "refused by yngest: reading dropped");
+    } else if (yngest_send(reading) != ESP_OK) {
         ESP_LOGW(TAG, "reading not queued");
     }
     if (err == ESP_OK) {
@@ -421,7 +460,7 @@ void app_main(void)
             vTaskDelay(pdMS_TO_TICKS(CONFIG_LED_TWIN_BLINK_MS)); /* let the blink be seen before sleep */
         }
         yngest_flush_and_disconnect(15000);
-    } else {
+    } else if (!yngest_refused()) {
         ESP_LOGW(TAG, "wake failed (%s), %u readings stay queued for the next wake", esp_err_to_name(err), (unsigned)yngest_queued());
     }
     esp_wifi_stop();

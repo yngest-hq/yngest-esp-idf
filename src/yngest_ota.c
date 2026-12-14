@@ -551,6 +551,8 @@ esp_err_t yngest_ota_run(const char *device_endpoint, const char *root_pem, cons
     ESP_LOGW(TAG, "built without CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE: a new image that crashes before its first connect is not rolled back");
 #endif
     bool permanent = false;
+    /* The download has its own time limit; connecting and checking the image come on top. */
+    yngest_guard_extend(CONFIG_YNGEST_OTA_TIMEOUT_S + 60);
     err = download(part, device_endpoint, root_pem, cert_pem, key_pem, &permanent);
     if (err != ESP_OK) {
         if (permanent) {

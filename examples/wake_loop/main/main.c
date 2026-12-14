@@ -88,12 +88,18 @@ static void on_desired(const char *desired_json, void *ctx)
 static void sleep_now(void)
 {
     uint32_t s = s_interval_s ? s_interval_s : CONFIG_YNGEST_WAKE_INTERVAL_S;
+    uint32_t refused_wait = yngest_refused_wait_s();
+    if (refused_wait > 0) {
+        s = refused_wait; /* refused: no point waking before the next try is due */
+    }
     ESP_LOGI(TAG, "sleeping for %u s", (unsigned)s);
     esp_deep_sleep((uint64_t)s * 1000000ULL);
 }
 
 void app_main(void)
 {
+    /* A wake that hangs ends after 150 s at the latest, so the board never waits for a reset. */
+    ESP_ERROR_CHECK(yngest_guard_start(150));
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         /* Never erase silently: the device key lives here. */
@@ -118,6 +124,12 @@ void app_main(void)
     }
     yngest_on_desired(on_desired, NULL);
 
+    /* Refused by yngest (revoked or deleted) and the next try is not due: stay offline. */
+    if (yngest_refused_wait_s() > 0) {
+        ESP_LOGW(TAG, "refused by yngest, next try in %u s", (unsigned)yngest_refused_wait_s());
+        sleep_now();
+    }
+
     if (!wifi_connect(20000)) {
         ESP_LOGW(TAG, "no Wi-Fi, %u readings stay queued", (unsigned)yngest_queued());
         sleep_now();
@@ -126,12 +138,12 @@ void app_main(void)
     err = yngest_wake(30000);
     char reading[96];
     snprintf(reading, sizeof(reading), "{\"wake\":%u,\"uptime_ms\":%lld}", (unsigned)s_wakes, (long long)(esp_timer_get_time() / 1000));
-    if (yngest_send(reading) != ESP_OK) {
+    if (!yngest_refused() && yngest_send(reading) != ESP_OK) {
         ESP_LOGW(TAG, "reading not queued");
     }
     if (err == ESP_OK) {
         yngest_flush_and_disconnect(15000);
-    } else {
+    } else if (!yngest_refused()) {
         ESP_LOGW(TAG, "wake failed (%s), %u readings stay queued for the next wake", esp_err_to_name(err), (unsigned)yngest_queued());
     }
     esp_wifi_stop();

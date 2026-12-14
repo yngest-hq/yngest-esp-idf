@@ -24,6 +24,10 @@
  * stays valid until its end date, and a later wake tries again after a backoff with jitter.
  * The device never renews twice within 24 hours. The recovery key is a second key made on the
  * chip at first boot and kept for the device's life; it only signs recovery requests.
+ *
+ * A revoked or deleted device learns it: when yngest refuses its certificate at connect, the
+ * wake stops at once instead of retrying, and after a second refusal (and one recovery attempt)
+ * the device stays in a refused state that costs almost no battery. See yngest_refused().
  */
 #pragma once
 
@@ -36,7 +40,7 @@
 extern "C" {
 #endif
 
-#define YNGEST_SDK_VERSION "0.1.0"
+#define YNGEST_SDK_VERSION "0.1.1"
 
 typedef struct {
     const char *mqtt_endpoint;    /*!< e.g. "mqtts://192.168.1.20:8883". Overridden by the yngest_cfg partition */
@@ -63,6 +67,8 @@ esp_err_t yngest_on_desired(yngest_desired_cb_t cb, void *user_ctx);
 /**
  * Steps 1 to 4 of the wake loop: time, enrolment on the first boot, connect, twin sync.
  * Returns ESP_OK when connected and the twin is in sync, so readings can be sent.
+ * ESP_ERR_NOT_ALLOWED when yngest refused the certificate: no more tries in this wake (see
+ * yngest_refused()).
  */
 esp_err_t yngest_wake(uint32_t timeout_ms);
 
@@ -82,6 +88,24 @@ esp_err_t yngest_report(const char *reported_json);
  */
 esp_err_t yngest_flush_and_disconnect(uint32_t timeout_ms);
 
+/**
+ * Never stay awake longer than max_awake_s (10 to 7200). Call it first in app_main() on a device
+ * that sleeps: when a wake hangs, in this SDK, in ESP-IDF or in your code, the device goes to deep
+ * sleep at the deadline for one wake interval and starts over, with its queued readings. If even
+ * that fails, the RTC watchdog resets the chip 30 s later. A device in the field then never needs
+ * someone to press its reset button. Choose a time well above a slow wake, for example 150 s; a
+ * firmware update gets its own time on top. Calling it again starts the time anew, so a device that
+ * never sleeps can call it in its main loop.
+ * Wakeup sources you set only right before sleeping (a button) do not work in that one sleep.
+ */
+esp_err_t yngest_guard_start(uint32_t max_awake_s);
+
+/** Turn the guard off, for an app that stays awake on purpose. */
+void yngest_guard_stop(void);
+
+/** Wakes the guard ended since power on: above 0 means something hangs. Worth reporting. */
+uint32_t yngest_guard_trips(void);
+
 /** True when the certificate is inside its renewal window. yngest_wake() then renews it by itself. */
 bool yngest_cert_renewal_due(void);
 
@@ -96,6 +120,37 @@ const char *yngest_device_id(void);
  * the Wi-Fi credentials of the example. len is the buffer size. ESP_ERR_NOT_FOUND if absent.
  */
 esp_err_t yngest_provisioning_get(const char *key, char *out, size_t len);
+
+/** What yngest_on_event() reports. */
+typedef enum {
+    /**
+     * yngest refuses this device's certificate (revoked or deleted), during yngest_wake(). The
+     * device is in the refused state: the queued readings are dropped and no new ones are queued,
+     * and it connects only once an hour, then up to once a day (yngest_refused_wait_s() says when;
+     * sleep that long). A good moment to show an error, for example blink an LED.
+     */
+    YNGEST_EVENT_REFUSED = 1,
+} yngest_event_t;
+
+typedef void (*yngest_event_cb_t)(yngest_event_t event, void *user_ctx);
+
+/** Register a handler for the events above. */
+esp_err_t yngest_on_event(yngest_event_cb_t cb, void *user_ctx);
+
+/**
+ * True while yngest refuses this device. It gets there after two refused connections in a row
+ * (MQTT CONNACK 4 or 5) and one refused recovery, and stays there across deep sleep and power
+ * loss. yngest_wake() and yngest_send() then return ESP_ERR_NOT_ALLOWED. Any accepted connection
+ * ends it; so does a new claim code in yngest_cfg (the device enrols again as a new device) or
+ * erasing the flash.
+ */
+bool yngest_refused(void);
+
+/**
+ * Seconds until the refused device may try to connect again, 0 when it may try now (or is not
+ * refused). Call it before starting Wi-Fi: while it is above 0 there is nothing to do online.
+ */
+uint32_t yngest_refused_wait_s(void);
 
 /** Free everything yngest_init() allocated. The identity in NVS stays. */
 void yngest_deinit(void);

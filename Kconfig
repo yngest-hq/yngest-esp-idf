@@ -81,6 +81,15 @@ menu "yngest"
         string "SNTP server"
         default "pool.ntp.org"
 
+    config YNGEST_SNTP_INTERVAL_S
+        int "Seconds between clock syncs"
+        default 3600
+        range 300 86400
+        help
+            The clock that runs in deep sleep can be off by more than 1 %, so the time of the
+            readings drifts between two syncs: up to about 40 s in an hour, over 15 minutes in a
+            day. A sync takes one short UDP exchange on a wake that connects anyway.
+
     config YNGEST_SNTP_TIMEOUT_MS
         int "SNTP wait in milliseconds"
         default 10000

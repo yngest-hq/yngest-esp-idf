@@ -2,6 +2,18 @@
 
 All notable changes to the yngest ESP-IDF component. Versions follow [semantic versioning](https://semver.org). Before 1.0.0 a minor version may change the API.
 
+## Unreleased
+
+## 0.1.1
+
+Update from 0.1.0: every app on it can hang (first entry) and its clock drifts (second entry).
+
+- **Fixed: a device could hang for good, awake and silent.** When the acknowledgement of one message arrived in the same moment the next one was published (two `yngest_report()` in a row, or a report and a reading), the MQTT client and the SDK each waited for a lock the other held. Nothing ended that wait, only the reset button. The SDK now holds no lock while it calls the MQTT client. Every app on 0.1.0 is affected: update.
+- **Fixed: the clock of a sleeping device ran minutes wrong.** The SDK synced with SNTP once a day, but the clock that runs in deep sleep can be off by more than 1 %: a board that slept 60 s at a time was 14 minutes ahead after 19 hours, and so was the `ts` of its readings. The SDK now syncs every hour (`CONFIG_YNGEST_SNTP_INTERVAL_S`, 300 s to a day) and logs a correction of 2 s or more. When the time server does not answer, a device with a valid clock tries again after the same interval instead of waiting for it on every wake.
+- **Wake guard: no hang needs a reset button any more.** New: `yngest_guard_start(max_awake_s)`, called first in `app_main()`. A wake that takes longer, whatever it hangs in, ends in deep sleep for one wake interval with the queued readings kept; if even that fails, the RTC watchdog resets the chip 30 s later. A firmware update gets its own time on top. `yngest_guard_trips()` counts the wakes it ended, so you can report them, and `yngest_guard_stop()` turns it off for an app that stays awake on purpose. Both examples use it with 150 s.
+- **A refused device stops knocking.** When yngest refuses the certificate at connect (MQTT CONNACK 4 or 5, for example after `device.revoke`), the wake ends at once with `ESP_ERR_NOT_ALLOWED` instead of retrying until the timeout. A second refusal in a row tries the recovery key once, so a server-side mistake heals; if that is refused too the device enters the refused state, kept in NVS: the queued readings are dropped and no new ones queued, one connection attempt after 1 hour, doubling up to once every 24 hours. New: `yngest_on_event()` with `YNGEST_EVENT_REFUSED`, `yngest_refused()`, `yngest_refused_wait_s()`. An accepted connection, a new claim code in `yngest_cfg` (the board enrols as a new device) or erasing the flash ends the state. A refused wake no longer rolls back a firmware image on trial. Both examples sleep until the next attempt is due while refused, with Wi-Fi off; `led_twin` flashes three times when it wakes.
+- **`led_twin` keeps room for a crash report.** Its partition table has a 64 KB `coredump` partition at the end of the 4 MB flash, so a later version can store the last crash and send it, without a new USB flash: no update over the air can change the partition table. Flash it once over USB to get the new table.
+
 ## 0.1.0
 
 First release, an alpha for the yngest public beta. The API may still change.

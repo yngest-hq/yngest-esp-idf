@@ -25,6 +25,7 @@ The full wake loop, because a device keeps what its first firmware does:
 | `src/` | Implementation |
 | `Kconfig` | Fallback endpoints and claim code, wake interval, queue size, backoff, SNTP, firmware updates |
 | `src/yngest_identity.c` | Key on the chip, CSR, enrolment, identity in NVS |
+| `src/yngest_guard.c` | Wake guard: ends a wake that hangs with deep sleep, the RTC watchdog behind it |
 | `src/yngest_ota.c` | Firmware updates: plan from `desired.firmware`, signature check with `fw_key`, download into the passive slot, trial and rollback, failed and rolled-back images remembered in NVS (namespace `yngest_ota`) |
 | `examples/wake_loop` | Sleeping sensor, the reference example. Reads its provisioning from the `yngest_cfg` NVS partition, so one build runs on any board |
 | `idf_component.yml` | Registry manifest |
@@ -44,4 +45,6 @@ CI builds the example for all seven Wi-Fi targets and uploads the binaries, so a
 - No customer names, no secrets, no real claim codes, no references to files outside this folder.
 - Never disable certificate validity checks to make a connection work.
 - Never switch to a firmware image before its signature (with `fw_key`), size, SHA-256 and embedded version are checked. A new image is marked valid only after a twin answer.
+- Never hold a lock while calling the MQTT client: it calls the event handler with its own lock held, and the two wait for each other for good.
+- Every wait has a limit, and both examples start the wake guard first.
 - Every public function has a one-line plain-language comment saying why it exists.

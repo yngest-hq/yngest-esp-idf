@@ -220,6 +220,24 @@ static void finish_staged(void)
     nvs_close(h);
 }
 
+void yngest_identity_erase(void)
+{
+    static const char *const keys[] = {
+        "staged", "key_new", "cert_new", "na_new", "wo_new",
+        "device_id", "project_id", "key_pem", "cert_pem", "not_after", "win_opens",
+        "renew_nb", "renewed_for", "recov_nb", "refusal", "rec_reg",
+    };
+    nvs_handle_t h;
+    if (nvs_open(NS_ID, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        nvs_erase_key(h, keys[i]);
+    }
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 void yngest_identity_free(yngest_identity_t *id)
 {
     if (id->key_pem) {

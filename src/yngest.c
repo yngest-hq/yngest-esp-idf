@@ -18,12 +18,13 @@
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
 #include "esp_ota_ops.h"
+#include "esp_random.h"
 #include "esp_secure_boot.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
-#include "freertos/semphr.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -41,6 +42,7 @@ static const char *TAG = "yngest";
 #define BIT_SUBSCRIBED BIT2
 #define BIT_DELTA BIT3
 #define BIT_PUBLISHED BIT4
+#define BIT_REFUSED BIT5
 
 /* ---------- queue kept across deep sleep ---------- */
 
@@ -78,6 +80,8 @@ RTC_DATA_ATTR static char s_renew_req[RENEW_ID_MAX + 1];
 RTC_DATA_ATTR static uint32_t s_renew_fails;
 /* Failed recoveries in a row, for the backoff. */
 RTC_DATA_ATTR static uint32_t s_recover_fails;
+/* When the time server last did not answer, 0 for never. */
+RTC_DATA_ATTR static int64_t s_sntp_tried;
 #else
 /* No retained RTC memory on this chip: the queue lives in NVS. */
 #define QUEUE_IN_RTC 0
@@ -86,6 +90,7 @@ static retained_t s_ret;
 static char s_renew_req[RENEW_ID_MAX + 1];
 static uint32_t s_renew_fails;
 static uint32_t s_recover_fails;
+static int64_t s_sntp_tried;
 #endif
 
 /* ---------- state ---------- */
@@ -101,16 +106,30 @@ static bool s_initialised;
 static bool s_sntp_started;
 static yngest_desired_cb_t s_desired_cb;
 static void *s_desired_ctx;
+static yngest_event_cb_t s_event_cb;
+static void *s_event_ctx;
+/* Refused by yngest after enrolment (revoked or deleted): kept in NVS. */
+static yngest_refusal_t s_refusal;
+static int s_refused_code; /* the CONNACK code of the last refusal */
 
 static esp_mqtt_client_handle_t s_mqtt;
 static EventGroupHandle_t s_events;
-static SemaphoreHandle_t s_lock;
 static char s_delta[CONFIG_YNGEST_DELTA_MAX];
 static size_t s_delta_len;
 static int s_sub_msg_id = -1;
-static int s_pending[CONFIG_YNGEST_QUEUE_DEPTH + 4];
-static bool s_acked[CONFIG_YNGEST_QUEUE_DEPTH + 4];
+
+/* Published messages and their acknowledgements. Only a spinlock guards them, and it is never held
+ * across a call: the MQTT client calls on_mqtt() with its own lock held, so a lock of ours held
+ * while publishing (which waits for the client's lock) would stop both tasks for good. */
+#define TRACK_MAX (CONFIG_YNGEST_QUEUE_DEPTH + 4)
+#define EARLY_MAX 8
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_pending[TRACK_MAX];
+static bool s_acked[TRACK_MAX];
 static size_t s_npending;
+/* Acknowledgements that arrived before publish_tracked() knew the id, newest overwrites oldest. */
+static int s_early[EARLY_MAX];
+static size_t s_nearly;
 
 static void persist_queue(void)
 {
@@ -122,6 +141,15 @@ static void persist_queue(void)
         nvs_close(h);
     }
 #endif
+}
+
+/* Drops every queued reading. The msg_id counter, the applied twin version and the time sync
+ * stay. */
+static void drop_queue(void)
+{
+    s_ret.count = 0;
+    memset(s_ret.e, 0, sizeof(s_ret.e));
+    persist_queue();
 }
 
 static void load_queue(void)
@@ -139,6 +167,30 @@ static void load_queue(void)
     if (s_ret.magic != RETAINED_MAGIC || s_ret.count > CONFIG_YNGEST_QUEUE_DEPTH) {
         memset(&s_ret, 0, sizeof(s_ret));
         s_ret.magic = RETAINED_MAGIC;
+    }
+}
+
+static void load_refusal(void)
+{
+    nvs_handle_t h;
+    size_t len = sizeof(s_refusal);
+    memset(&s_refusal, 0, sizeof(s_refusal));
+    if (nvs_open("yngest_id", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, "refusal", &s_refusal, &len) != ESP_OK || len != sizeof(s_refusal)) {
+            memset(&s_refusal, 0, sizeof(s_refusal));
+        }
+        nvs_close(h);
+    }
+}
+
+/* Written only when the state changes: on refusals and on the first accepted connection after one. */
+static void save_refusal(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("yngest_id", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "refusal", &s_refusal, sizeof(s_refusal));
+        nvs_commit(h);
+        nvs_close(h);
     }
 }
 
@@ -244,13 +296,36 @@ esp_err_t yngest_init(const yngest_config_t *config)
         return ESP_ERR_INVALID_ARG;
     }
     s_events = xEventGroupCreate();
-    s_lock = xSemaphoreCreateMutex();
-    if (s_events == NULL || s_lock == NULL) {
+    if (s_events == NULL) {
         yngest_deinit();
         return ESP_ERR_NO_MEM;
     }
+    yngest_guard_interval(s_cfg.wake_interval_s);
     load_queue();
     yngest_ota_boot();
+    load_refusal();
+    if (yngest_refusal_new_cfg(&s_refusal, yngest_refusal_hash(s_cfg.claim_code))) {
+        /* Refused before, and yngest_cfg now holds another claim code: start over as the new
+         * device. Readings of the refused device would land under the new device id: dropped. */
+        ESP_LOGW(TAG, "new claim code in %s: forgetting the refused identity and %u queued readings, enrolling again",
+                 CONFIG_YNGEST_CFG_PARTITION, (unsigned)s_ret.count);
+        yngest_identity_erase();
+        memset(&s_refusal, 0, sizeof(s_refusal));
+        uint64_t next = s_ret.next_msg_id, limit = s_ret.msg_id_limit;
+        memset(&s_ret, 0, sizeof(s_ret));
+        s_ret.magic = RETAINED_MAGIC;
+        s_ret.next_msg_id = next;
+        s_ret.msg_id_limit = limit;
+        s_renew_req[0] = '\0';
+        s_renew_fails = 0;
+        s_recover_fails = 0;
+        persist_queue();
+    }
+    if (s_refusal.refused && s_ret.count > 0) {
+        /* Queued before the device was refused (by firmware that kept them): never deliverable. */
+        ESP_LOGW(TAG, "refused by yngest: %u queued readings dropped", (unsigned)s_ret.count);
+        drop_queue();
+    }
     s_enrolled = yngest_identity_load(&s_id) == ESP_OK;
     /* The recovery key is made once, on the first boot, and kept for the device's life. A
      * device without one only loses the way back after an expired certificate. */
@@ -258,7 +333,32 @@ esp_err_t yngest_init(const yngest_config_t *config)
     s_initialised = true;
     ESP_LOGI(TAG, "init, firmware %s, %s, %u readings queued", s_cfg.fw_version,
              s_enrolled ? s_id.device_id : "not enrolled yet", (unsigned)s_ret.count);
+    if (s_refusal.refused) {
+        ESP_LOGW(TAG, "yngest refuses this device (revoked or deleted): it connects only once every %u s. "
+                 "A new claim code in %s, or erasing the flash, starts over",
+                 (unsigned)yngest_refused_backoff_s(s_refusal.level), CONFIG_YNGEST_CFG_PARTITION);
+    }
     return ESP_OK;
+}
+
+esp_err_t yngest_on_event(yngest_event_cb_t cb, void *user_ctx)
+{
+    s_event_cb = cb;
+    s_event_ctx = user_ctx;
+    return ESP_OK;
+}
+
+bool yngest_refused(void)
+{
+    return s_refusal.refused != 0;
+}
+
+uint32_t yngest_refused_wait_s(void)
+{
+    if (!s_refusal.refused || !yngest_time_valid()) {
+        return 0;
+    }
+    return (uint32_t)yngest_refusal_wait_s(&s_refusal, (int64_t)time(NULL));
 }
 
 esp_err_t yngest_on_desired(yngest_desired_cb_t cb, void *user_ctx)
@@ -280,44 +380,9 @@ size_t yngest_queued(void)
 
 /* ---------- time ---------- */
 
-static esp_err_t sync_time(void)
+/* One SNTP sync. Says by how much the clock was off, so a drifting clock shows in the log. */
+static esp_err_t sntp_sync(void)
 {
-    int64_t now = (int64_t)time(NULL);
-    bool fresh = yngest_time_valid() && s_ret.last_sntp > 0 && now - s_ret.last_sntp < 24 * 3600;
-    if (fresh) {
-        return ESP_OK;
-    }
-    if (!s_sntp_started) {
-        esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_YNGEST_SNTP_SERVER);
-        esp_err_t err = esp_netif_sntp_init(&sc);
-        if (err != ESP_OK) {
-            return err;
-        }
-        s_sntp_started = true;
-    }
-    if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(CONFIG_YNGEST_SNTP_TIMEOUT_MS)) == ESP_OK) {
-        s_ret.last_sntp = (int64_t)time(NULL);
-        return ESP_OK;
-    }
-    if (yngest_time_valid()) {
-        /* The clock kept running through deep sleep; a missed sync is tolerated. */
-        ESP_LOGW(TAG, "SNTP did not answer, using the retained clock");
-        return ESP_OK;
-    }
-    /* TLS cannot check certificate dates with a clock in 1970: refuse to connect. */
-    ESP_LOGE(TAG, "clock not set and SNTP (%s) did not answer: not connecting", CONFIG_YNGEST_SNTP_SERVER);
-    return ESP_ERR_INVALID_STATE;
-}
-
-/* A recovery request must carry the time within minutes of the server's clock: sync with SNTP
- * now unless that happened in the last few minutes. The clock retained through deep sleep may
- * have drifted. */
-static esp_err_t sync_time_now(void)
-{
-    int64_t now = (int64_t)time(NULL);
-    if (yngest_time_valid() && s_ret.last_sntp > 0 && now - s_ret.last_sntp >= 0 && now - s_ret.last_sntp < 300) {
-        return ESP_OK;
-    }
     if (!s_sntp_started) {
         esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_YNGEST_SNTP_SERVER);
         esp_err_t err = esp_netif_sntp_init(&sc);
@@ -328,11 +393,54 @@ static esp_err_t sync_time_now(void)
     } else {
         esp_netif_sntp_start(); /* restarts the service: a fresh sync */
     }
+    bool was_valid = yngest_time_valid();
+    int64_t offset_ms = yngest_now_ms() - esp_timer_get_time() / 1000;
     if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(CONFIG_YNGEST_SNTP_TIMEOUT_MS)) != ESP_OK) {
         return ESP_ERR_TIMEOUT;
     }
+    offset_ms = yngest_now_ms() - esp_timer_get_time() / 1000 - offset_ms;
+    if (was_valid && (offset_ms >= 2000 || offset_ms <= -2000)) {
+        ESP_LOGI(TAG, "clock corrected by %" PRId64 " s", offset_ms / 1000);
+    }
     s_ret.last_sntp = (int64_t)time(NULL);
     return ESP_OK;
+}
+
+/* Syncs the clock when the last sync is older than CONFIG_YNGEST_SNTP_INTERVAL_S: the clock that
+ * runs in deep sleep drifts by 1 % and more, and every reading carries its time. */
+static esp_err_t sync_time(void)
+{
+    int64_t now = (int64_t)time(NULL);
+    int64_t last = s_ret.last_sntp > s_sntp_tried ? s_ret.last_sntp : s_sntp_tried;
+    if (yngest_time_valid() && s_ret.last_sntp > 0 && now >= last && now - last < CONFIG_YNGEST_SNTP_INTERVAL_S) {
+        return ESP_OK;
+    }
+    esp_err_t err = sntp_sync();
+    if (err == ESP_OK) {
+        s_sntp_tried = 0;
+        return ESP_OK;
+    }
+    if (yngest_time_valid()) {
+        /* The clock kept running through deep sleep; a missed sync is tolerated and tried again
+         * after the interval, so a network without a time server does not cost every wake. */
+        s_sntp_tried = (int64_t)time(NULL);
+        ESP_LOGW(TAG, "SNTP did not answer, using the retained clock");
+        return ESP_OK;
+    }
+    /* TLS cannot check certificate dates with a clock in 1970: refuse to connect. */
+    ESP_LOGE(TAG, "clock not set and SNTP (%s) did not answer: not connecting", CONFIG_YNGEST_SNTP_SERVER);
+    return err == ESP_ERR_TIMEOUT ? ESP_ERR_INVALID_STATE : err;
+}
+
+/* A recovery request must carry the time within minutes of the server's clock: sync with SNTP
+ * now unless that happened in the last few minutes. */
+static esp_err_t sync_time_now(void)
+{
+    int64_t now = (int64_t)time(NULL);
+    if (yngest_time_valid() && s_ret.last_sntp > 0 && now - s_ret.last_sntp >= 0 && now - s_ret.last_sntp < 300) {
+        return ESP_OK;
+    }
+    return sntp_sync();
 }
 
 /* ---------- MQTT ---------- */
@@ -340,6 +448,61 @@ static esp_err_t sync_time_now(void)
 static void topic(char *out, size_t len, const char *suffix)
 {
     snprintf(out, len, "yngest/v1/%s/%s", s_id.device_id, suffix);
+}
+
+static void track_reset(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_npending = 0;
+    s_nearly = 0;
+    memset(s_early, 0, sizeof(s_early));
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void track_ack(int id)
+{
+    bool known = false;
+    portENTER_CRITICAL(&s_mux);
+    for (size_t i = 0; i < s_npending; i++) {
+        if (s_pending[i] == id) {
+            s_acked[i] = true;
+            known = true;
+        }
+    }
+    if (!known) {
+        s_early[s_nearly++ % EARLY_MAX] = id;
+    }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* False when there is no room left to follow this message. */
+static bool track_add(int id)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_npending < TRACK_MAX) {
+        bool acked = false;
+        for (size_t i = 0; i < EARLY_MAX; i++) {
+            if (s_early[i] == id) {
+                acked = true;
+                s_early[i] = 0;
+            }
+        }
+        s_pending[s_npending] = id;
+        s_acked[s_npending] = acked;
+        s_npending++;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return ok;
+}
+
+static bool track_full(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    bool full = s_npending >= TRACK_MAX;
+    portEXIT_CRITICAL(&s_mux);
+    return full;
 }
 
 static void on_mqtt(void *arg, esp_event_base_t base, int32_t event_id, void *data)
@@ -358,7 +521,14 @@ static void on_mqtt(void *arg, esp_event_base_t base, int32_t event_id, void *da
             ESP_LOGW(TAG, "transport error: tls 0x%x, stack 0x%x", ev->error_handle->esp_tls_last_esp_err,
                      ev->error_handle->esp_tls_stack_err);
         } else if (ev->error_handle && ev->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
-            ESP_LOGW(TAG, "connection refused by the server (0x%x)", ev->error_handle->connect_return_code);
+            int code = ev->error_handle->connect_return_code;
+            ESP_LOGW(TAG, "connection refused by the server (0x%x)", code);
+            /* 4 and 5: the certificate is not accepted. Another try in this wake cannot help. */
+            if (code == MQTT_CONNECTION_REFUSE_BAD_USERNAME || code == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED) {
+                s_refused_code = code;
+                xEventGroupSetBits(s_events, BIT_REFUSED | BIT_FAILED);
+                break;
+            }
         }
         xEventGroupSetBits(s_events, BIT_FAILED);
         break;
@@ -368,13 +538,7 @@ static void on_mqtt(void *arg, esp_event_base_t base, int32_t event_id, void *da
         }
         break;
     case MQTT_EVENT_PUBLISHED:
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        for (size_t i = 0; i < s_npending; i++) {
-            if (s_pending[i] == ev->msg_id) {
-                s_acked[i] = true;
-            }
-        }
-        xSemaphoreGive(s_lock);
+        track_ack(ev->msg_id);
         xEventGroupSetBits(s_events, BIT_PUBLISHED);
         break;
     case MQTT_EVENT_DATA:
@@ -406,7 +570,7 @@ static void mqtt_close(void)
         esp_mqtt_client_destroy(s_mqtt);
         s_mqtt = NULL;
     }
-    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAILED | BIT_SUBSCRIBED | BIT_DELTA | BIT_PUBLISHED);
+    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAILED | BIT_SUBSCRIBED | BIT_DELTA | BIT_PUBLISHED | BIT_REFUSED);
 }
 
 static esp_err_t mqtt_connect_once(uint32_t wait_ms)
@@ -422,7 +586,7 @@ static esp_err_t mqtt_connect_once(uint32_t wait_ms)
         .network.disable_auto_reconnect = true,
         .network.timeout_ms = 10000,
     };
-    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAILED);
+    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAILED | BIT_REFUSED);
     s_mqtt = esp_mqtt_client_init(&mc);
     if (s_mqtt == NULL) {
         return ESP_ERR_NO_MEM;
@@ -437,11 +601,13 @@ static esp_err_t mqtt_connect_once(uint32_t wait_ms)
     if (b & BIT_CONNECTED) {
         return ESP_OK;
     }
+    bool refused = (xEventGroupGetBits(s_events) & BIT_REFUSED) != 0;
     mqtt_close();
-    return ESP_ERR_TIMEOUT;
+    return refused ? ESP_ERR_NOT_ALLOWED : ESP_ERR_TIMEOUT;
 }
 
-/* Exponential backoff with full jitter until the deadline, never a fixed interval. */
+/* Exponential backoff with full jitter until the deadline, never a fixed interval.
+ * ESP_ERR_NOT_ALLOWED at once when the server refuses the certificate. */
 static esp_err_t mqtt_connect(int64_t deadline_ms)
 {
     for (uint32_t attempt = 0;; attempt++) {
@@ -449,8 +615,9 @@ static esp_err_t mqtt_connect(int64_t deadline_ms)
         if (left <= 0) {
             return ESP_ERR_TIMEOUT;
         }
-        if (mqtt_connect_once(left > 15000 ? 15000 : (uint32_t)left) == ESP_OK) {
-            return ESP_OK;
+        esp_err_t err = mqtt_connect_once(left > 15000 ? 15000 : (uint32_t)left);
+        if (err == ESP_OK || err == ESP_ERR_NOT_ALLOWED) {
+            return err;
         }
         uint32_t wait = yngest_backoff_ms(attempt, CONFIG_YNGEST_BACKOFF_BASE_MS, CONFIG_YNGEST_BACKOFF_CAP_MS);
         left = deadline_ms - yngest_now_ms();
@@ -467,41 +634,37 @@ static int publish_tracked(const char *suffix, const char *data)
 {
     char t[96];
     topic(t, sizeof(t), suffix);
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    int id = -1;
-    if (s_npending < sizeof(s_pending) / sizeof(s_pending[0])) {
-        id = esp_mqtt_client_publish(s_mqtt, t, data, 0, 1, 0);
-        if (id > 0) {
-            s_pending[s_npending] = id;
-            s_acked[s_npending] = false;
-            s_npending++;
-        }
+    if (track_full()) {
+        return -1;
     }
-    xSemaphoreGive(s_lock);
+    int id = esp_mqtt_client_publish(s_mqtt, t, data, 0, 1, 0);
+    if (id > 0 && !track_add(id)) {
+        return -1;
+    }
     return id;
 }
 
 static bool all_acked(void)
 {
     bool ok = true;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    portENTER_CRITICAL(&s_mux);
     for (size_t i = 0; i < s_npending; i++) {
         ok = ok && s_acked[i];
     }
-    xSemaphoreGive(s_lock);
+    portEXIT_CRITICAL(&s_mux);
     return ok;
 }
 
 static bool is_acked(int id)
 {
     bool ok = false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    portENTER_CRITICAL(&s_mux);
     for (size_t i = 0; i < s_npending; i++) {
         if (s_pending[i] == id) {
             ok = s_acked[i];
         }
     }
-    xSemaphoreGive(s_lock);
+    portEXIT_CRITICAL(&s_mux);
     return ok;
 }
 
@@ -839,11 +1002,60 @@ esp_err_t yngest_wake(uint32_t timeout_ms)
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = wake(timeout_ms);
-    if (err != ESP_OK) {
-        /* A new image that cannot connect on its first wake goes back to the previous one. */
+    if (err != ESP_OK && err != ESP_ERR_NOT_ALLOWED) {
+        /* A new image that cannot connect on its first wake goes back to the previous one. A
+         * refused certificate is no fault of the image: it stays. */
         yngest_ota_reject();
     }
+    if (err == ESP_ERR_NOT_ALLOWED && s_refusal.refused && s_event_cb) {
+        s_event_cb(YNGEST_EVENT_REFUSED, s_event_ctx);
+    }
     return err;
+}
+
+/* The server refused the certificate (CONNACK 4 or 5) after a successful enrolment: no more
+ * tries in this wake. A second refusal in a row tries the recovery key once; if that does not
+ * help, the device enters the refused state and connects only once an hour, then up to once a
+ * day. ESP_OK only when a recovered certificate connected. */
+static esp_err_t on_refused(int64_t deadline)
+{
+    int64_t now = (int64_t)time(NULL);
+    uint32_t cfg = yngest_refusal_hash(s_cfg.claim_code);
+    yngest_refusal_step_t step = yngest_refusal_on_refused(&s_refusal, now, cfg, esp_random());
+    save_refusal();
+    if (step == YNGEST_REFUSAL_NEXT_WAKE) {
+        ESP_LOGW(TAG, "yngest refused the certificate of %s (0x%x): no more tries in this wake. Is the device revoked or deleted?",
+                 s_id.device_id, s_refused_code);
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    if (step == YNGEST_REFUSAL_RECOVER) {
+        ESP_LOGW(TAG, "refused twice in a row: trying the recovery key once");
+        uint32_t retry_after_s = 0;
+        if (sync_time_now() == ESP_OK &&
+            yngest_identity_recover(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, &retry_after_s) == ESP_OK) {
+            yngest_refusal_on_recovered(&s_refusal);
+            save_refusal();
+            esp_err_t err = mqtt_connect(deadline);
+            if (err == ESP_ERR_NOT_ALLOWED) {
+                return on_refused(deadline); /* counts as the first refusal of the new certificate */
+            }
+            if (err == ESP_OK && yngest_refusal_on_accepted(&s_refusal)) {
+                save_refusal();
+            }
+            return err;
+        }
+        yngest_refusal_enter(&s_refusal, (int64_t)time(NULL), cfg, esp_random());
+        save_refusal();
+    }
+    /* Readings of a refused device could never be delivered under its id: dropped, and
+     * yngest_send() queues no new ones until the state ends. */
+    unsigned dropped = (unsigned)s_ret.count;
+    drop_queue();
+    ESP_LOGE(TAG, "yngest refuses %s (revoked or deleted): %u queued readings dropped and no new ones queued, "
+             "next connection attempt in %u s. A new claim code in %s, or erasing the flash, starts over",
+             s_id.device_id, dropped, (unsigned)yngest_refusal_wait_s(&s_refusal, (int64_t)time(NULL)),
+             CONFIG_YNGEST_CFG_PARTITION);
+    return ESP_ERR_NOT_ALLOWED;
 }
 
 static esp_err_t wake(uint32_t timeout_ms)
@@ -855,6 +1067,12 @@ static esp_err_t wake(uint32_t timeout_ms)
     }
     /* sync_time may have moved the wall clock: recompute the deadline from now. */
     deadline = yngest_now_ms() + timeout_ms;
+    /* Refused by yngest: no connection, no renewal, no recovery until the backoff has passed. */
+    int64_t wait_s = yngest_refusal_wait_s(&s_refusal, (int64_t)time(NULL));
+    if (wait_s > 0) {
+        ESP_LOGW(TAG, "refused by yngest: next connection attempt in %" PRId64 " s", wait_s);
+        return ESP_ERR_NOT_ALLOWED;
+    }
     if (!s_enrolled) {
         err = yngest_identity_enroll(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, s_cfg.claim_code);
         if (err != ESP_OK) {
@@ -876,11 +1094,19 @@ static esp_err_t wake(uint32_t timeout_ms)
     } else if (s_renew_req[0] != '\0') {
         try_renew("requested by yngest");
     }
-    s_npending = 0;
+    track_reset();
     err = mqtt_connect(deadline);
-    if (err != ESP_OK) {
+    if (err == ESP_ERR_NOT_ALLOWED) {
+        err = on_refused(deadline);
+        if (err != ESP_OK) {
+            return err;
+        }
+    } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "not connected before the timeout");
         return err;
+    } else if (yngest_refusal_on_accepted(&s_refusal)) {
+        ESP_LOGI(TAG, "yngest accepts this device again");
+        save_refusal();
     }
     err = twin_sync(deadline);
     if (err != ESP_OK) {
@@ -904,6 +1130,7 @@ esp_err_t yngest_report(const char *reported_json)
     const cJSON *wi = obj ? cJSON_GetObjectItemCaseSensitive(j, "wake_interval_s") : NULL;
     if (cJSON_IsNumber(wi) && wi->valuedouble >= 1) {
         s_cfg.wake_interval_s = (uint32_t)wi->valuedouble;
+        yngest_guard_interval(s_cfg.wake_interval_s);
     }
     cJSON_Delete(j);
     if (!obj) {
@@ -929,6 +1156,11 @@ esp_err_t yngest_send(const char *payload_json)
     cJSON_Delete(j);
     if (!ok) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (s_refusal.refused) {
+        /* It could never be delivered under this device id. */
+        ESP_LOGW(TAG, "refused by yngest: reading not queued");
+        return ESP_ERR_NOT_ALLOWED;
     }
     if (!yngest_time_valid()) {
         ESP_LOGE(TAG, "clock not set, call yngest_wake() first so the reading gets a real time");
@@ -1045,12 +1277,10 @@ void yngest_deinit(void)
         vEventGroupDelete(s_events);
         s_events = NULL;
     }
-    if (s_lock) {
-        vSemaphoreDelete(s_lock);
-        s_lock = NULL;
-    }
     yngest_ota_forget_plan();
     memset(&s_cfg, 0, sizeof(s_cfg));
+    s_event_cb = NULL;
+    s_event_ctx = NULL;
     s_enrolled = false;
     s_initialised = false;
 }

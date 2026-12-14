@@ -16,6 +16,8 @@ Desired keys: `led`, `wake_interval_s` (10 to 86400, default 30), and `identify_
 
 Step by step, from a bare board: the tutorial in the [component README](../../README.md#tutorial-an-esp32-whose-led-follows-the-twin). Provisioning works as in [wake_loop](../wake_loop): endpoints, device root, claim code and Wi-Fi come from the `yngest_cfg` partition at `0x12000`, so one build runs on every board.
 
+If yngest refuses the board (it was revoked or deleted), the LED flashes three times and the board sleeps until its next connection attempt is due (1 hour, doubling up to a day), with Wi-Fi off; BOOT still wakes it. A `yngest_cfg` with a new claim code makes it enrol as a new device.
+
 Pins: `idf.py menuconfig`, menu "led_twin example" (LED GPIO, active low, BOOT GPIO, blink time).
 
 Firmware updates: the board has two OTA slots and a bootloader that goes back to the previous firmware when a new one does not connect. The version is in `version.txt`; bump it, build, then `firmware.upload` the file `build/yngest_led_twin.bin` with that version and `firmware.assign` it to the board. It installs the update on its next wake. Details in the [component README](../../README.md#firmware-updates).
