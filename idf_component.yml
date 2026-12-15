@@ -1,4 +1,4 @@
-version: "0.1.1"
+version: "0.1.2"
 description: "yngest makes secure IoT development easy for AI agents. This is the device SDK: an identity per device made on the chip, device twin, readings that survive deep sleep, signed firmware updates. Alpha, the API may still change."
 url: "https://yngest.com"
 repository: "https://github.com/yngest-hq/yngest-esp-idf.git"
@@ -10,7 +10,7 @@ maintainers:
 tags: [mqtt, tls, mtls, device-twin, provisioning, iot]
 targets: [esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6]
 dependencies:
-  idf: ">=5.3"
+  idf: ">=5.3,<6.0"
 # Examples: examples/led_twin and examples/wake_loop ship inside the package and the registry
 # lists everything under examples/ by itself. An `examples:` list is only for examples outside
 # that folder (the component manager skips the others and would upload an empty archive).

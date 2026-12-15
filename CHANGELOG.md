@@ -4,6 +4,12 @@ All notable changes to the yngest ESP-IDF component. Versions follow [semantic v
 
 ## Unreleased
 
+## 0.1.2
+
+- **ESP-IDF 5.3 to 5.5 only.** The component now declares `>=5.3,<6.0`. ESP-IDF 6.0 removed parts the SDK uses, so it does not build there yet. Support for 6.x follows.
+- **Both examples keep room for encrypted keys.** Their partition tables have a 4 KB `nvs_keys` partition in space that was free, so flash encryption with an encrypted NVS can be turned on later. Nothing uses it until then. No update over the air can change the partition table, so a board gets it with a flash over USB. Nothing else moved, and a board on the old table keeps working.
+- **`wake_loop` has the 64 KB `coredump` partition too**, as `led_twin` since 0.1.1.
+
 ## 0.1.1
 
 Update from 0.1.0: every app on it can hang (first entry) and its clock drifts (second entry).

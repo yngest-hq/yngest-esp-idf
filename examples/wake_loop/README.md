@@ -39,7 +39,7 @@ The device key and certificate live in the default `nvs` partition, so rewriting
 
 The firmware version is in `version.txt`. Bump it for every build you hand to `firmware.upload`; the board installs an assigned version on its next wake and goes back to the previous one if the new one does not connect ([Firmware updates](../../README.md#firmware-updates)).
 
-Build it yourself (ESP-IDF 5.3 or newer, tested in CI with 5.5 for esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5 and esp32c6):
+Build it yourself (ESP-IDF 5.3 to 5.5, tested in CI with 5.5 for esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5 and esp32c6):
 
 ```bash
 idf.py set-target esp32c3

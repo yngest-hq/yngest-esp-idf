@@ -40,7 +40,7 @@
 extern "C" {
 #endif
 
-#define YNGEST_SDK_VERSION "0.1.1"
+#define YNGEST_SDK_VERSION "0.1.2"
 
 typedef struct {
     const char *mqtt_endpoint;    /*!< e.g. "mqtts://192.168.1.20:8883". Overridden by the yngest_cfg partition */

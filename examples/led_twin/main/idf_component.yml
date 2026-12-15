@@ -1,8 +1,8 @@
 ## The yngest component from the ESP Component Registry, for a project made with
-##   idf.py create-project-from-example "yngest/yngest^0.1.1:led_twin"
+##   idf.py create-project-from-example "yngest/yngest^0.1.2:led_twin"
 ## Inside the SDK repository the example's CMakeLists.txt builds against the component in the
 ## repository instead and does not read this file.
 dependencies:
-  idf: ">=5.3"
+  idf: ">=5.3,<6.0"
   yngest/yngest:
     version: "*"

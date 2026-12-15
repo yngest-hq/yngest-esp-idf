@@ -6,14 +6,14 @@ yngest puts these parts into one service between your devices and your own datab
 
 This component is the device side of [yngest](https://yngest.com) for ESP-IDF: the secure link between your ESP32 and the software your agent built. It gives every device its own key and certificate, made on the chip, keeps a device twin so your app can read and change settings while the device sleeps, keeps readings across deep sleep until the server acknowledged them, renews its certificate on its own (and recovers it after the end date with a recovery key made on the chip), reconnects with backoff and jitter, and installs signed firmware updates into A/B partitions, going back to the previous firmware when a new one cannot connect.
 
-Every Wi-Fi ESP32: esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6. ESP-IDF 5.3 or newer. Tested on hardware: esp32. Built in CI for every release: the other six.
+Every Wi-Fi ESP32: esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6. ESP-IDF 5.3 to 5.5, not 6.x yet. Tested on hardware: esp32. Built in CI for every release: the other six.
 
 ## Install
 
 The component is published in the ESP Component Registry as [`yngest/yngest`](https://components.espressif.com/components/yngest/yngest). Add it to your own project:
 
 ```bash
-idf.py add-dependency "yngest/yngest^0.1.1"
+idf.py add-dependency "yngest/yngest^0.1.2"
 ```
 
 That writes the dependency into `main/idf_component.yml`, and the next `idf.py build` downloads it. Then `#include "yngest.h"` in your code.
@@ -21,7 +21,7 @@ That writes the dependency into `main/idf_component.yml`, and the next `idf.py b
 Or start from an example, a complete project you can build right away:
 
 ```bash
-idf.py create-project-from-example "yngest/yngest^0.1.1:led_twin"
+idf.py create-project-from-example "yngest/yngest^0.1.2:led_twin"
 cd led_twin
 idf.py set-target esp32
 idf.py build
@@ -103,7 +103,7 @@ Tested on an ESP32-D0WD-V3 board of the "ESP32 DevKit V1 / NodeMCU-32S" kind (bl
 |---|---|
 | An ESP32 dev board with 4 MB flash and a USB cable **with data lines** | Many cheap cables only charge |
 | The USB driver of the board's USB chip | CH9102 / CH340 (WCH driver) or CP2102 (Silicon Labs driver). Windows 11 and macOS usually have them |
-| [ESP-IDF 5.3 or newer](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/get-started/) | Build and flash |
+| [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32/get-started/) (5.3 or newer works, 6.x does not yet) | Build and flash |
 | `pip install esptool esp-idf-nvs-partition-gen` | Write the provisioning partition (both ship with ESP-IDF too) |
 | A 2.4 GHz Wi-Fi | The ESP32 does not do 5 GHz (only the -C5 does). A dual-band router with one network name is fine |
 | A yngest project with a database route | Your agent sets it up: "Connect my ESP32 to my Supabase with yngest" |
@@ -146,7 +146,7 @@ idf.py set-target esp32
 idf.py build
 ```
 
-No clone of this repository? `idf.py create-project-from-example "yngest/yngest^0.1.1:led_twin"` gives you the same project in a folder `led_twin` (see [Install](#install)).
+No clone of this repository? `idf.py create-project-from-example "yngest/yngest^0.1.2:led_twin"` gives you the same project in a folder `led_twin` (see [Install](#install)).
 
 The same build runs on every board of that chip: nothing about your Wi-Fi, your device or the server is compiled in. It all comes from the `yngest_cfg` partition in step 5.
 
