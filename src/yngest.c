@@ -302,7 +302,9 @@ esp_err_t yngest_init(const yngest_config_t *config)
     }
     yngest_guard_interval(s_cfg.wake_interval_s);
     load_queue();
+    yngest_crash_start();
     yngest_ota_boot();
+    yngest_crash_boot();
     load_refusal();
     if (yngest_refusal_new_cfg(&s_refusal, yngest_refusal_hash(s_cfg.claim_code))) {
         /* Refused before, and yngest_cfg now holds another claim code: start over as the new
@@ -900,6 +902,7 @@ static void try_renew(const char *reason)
         return;
     }
     ESP_LOGI(TAG, "renewing the certificate (%s)", reason);
+    yngest_step("renew");
     uint32_t retry_after_s = 0;
     esp_err_t err = yngest_identity_renew(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, &retry_after_s);
     if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
@@ -1014,9 +1017,11 @@ esp_err_t yngest_wake(uint32_t timeout_ms)
 }
 
 /* The server refused the certificate (CONNACK 4 or 5) after a successful enrolment: no more
- * tries in this wake. A second refusal in a row tries the recovery key once; if that does not
- * help, the device enters the refused state and connects only once an hour, then up to once a
- * day. ESP_OK only when a recovered certificate connected. */
+ * tries in this wake. A second refusal in a row tries the recovery key once; if yngest refuses
+ * that too, the device enters the refused state and connects only once an hour, then up to once
+ * a day. A recovery that never got yngest's answer (no DNS, no network, a server error) keeps
+ * the readings and is tried again after the next refusal. ESP_OK only when a recovered
+ * certificate connected. */
 static esp_err_t on_refused(int64_t deadline)
 {
     int64_t now = (int64_t)time(NULL);
@@ -1031,8 +1036,10 @@ static esp_err_t on_refused(int64_t deadline)
     if (step == YNGEST_REFUSAL_RECOVER) {
         ESP_LOGW(TAG, "refused twice in a row: trying the recovery key once");
         uint32_t retry_after_s = 0;
-        if (sync_time_now() == ESP_OK &&
-            yngest_identity_recover(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, &retry_after_s) == ESP_OK) {
+        esp_err_t rerr = sync_time_now() == ESP_OK
+                             ? yngest_identity_recover(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, &retry_after_s)
+                             : ESP_ERR_TIMEOUT;
+        if (rerr == ESP_OK) {
             yngest_refusal_on_recovered(&s_refusal);
             save_refusal();
             esp_err_t err = mqtt_connect(deadline);
@@ -1044,8 +1051,15 @@ static esp_err_t on_refused(int64_t deadline)
             }
             return err;
         }
-        yngest_refusal_enter(&s_refusal, (int64_t)time(NULL), cfg, esp_random());
+        bool refused = yngest_refusal_on_recover_failed(&s_refusal, rerr, (int64_t)time(NULL), cfg, esp_random());
         save_refusal();
+        if (!refused) {
+            /* No answer from yngest (DNS, network, server error, rate limit): not a refusal.
+             * The readings stay for the next wake. */
+            ESP_LOGW(TAG, "recovery did not reach yngest's verdict (%s): %u readings stay queued, the recovery is tried again after the next refusal",
+                     esp_err_to_name(rerr), (unsigned)s_ret.count);
+            return ESP_ERR_NOT_ALLOWED;
+        }
     }
     /* Readings of a refused device could never be delivered under its id: dropped, and
      * yngest_send() queues no new ones until the state ends. */
@@ -1058,9 +1072,33 @@ static esp_err_t on_refused(int64_t deadline)
     return ESP_ERR_NOT_ALLOWED;
 }
 
+/* A report of an unexpected reset goes out first, right after the twin: a device that crashes
+ * later in every wake still gets it through. */
+static void send_crash_report(int64_t deadline_ms)
+{
+    char *msg = yngest_crash_take();
+    if (msg == NULL) {
+        return;
+    }
+    yngest_step("crash report");
+    int id = publish_tracked("crash", msg);
+    free(msg);
+    int64_t until = yngest_now_ms() + 5000;
+    while (id > 0 && !is_acked(id) && yngest_now_ms() < (until < deadline_ms ? until : deadline_ms) &&
+           (xEventGroupGetBits(s_events) & BIT_CONNECTED)) {
+        xEventGroupWaitBits(s_events, BIT_PUBLISHED, pdTRUE, pdFALSE, pdMS_TO_TICKS(200));
+    }
+    if (id > 0 && is_acked(id)) {
+        yngest_crash_sent();
+    } else {
+        ESP_LOGW(TAG, "crash report not acknowledged, tried again on the next wake");
+    }
+}
+
 static esp_err_t wake(uint32_t timeout_ms)
 {
     int64_t deadline = yngest_now_ms() + timeout_ms;
+    yngest_step("time");
     esp_err_t err = sync_time();
     if (err != ESP_OK) {
         return err;
@@ -1074,6 +1112,7 @@ static esp_err_t wake(uint32_t timeout_ms)
         return ESP_ERR_NOT_ALLOWED;
     }
     if (!s_enrolled) {
+        yngest_step("enrol");
         err = yngest_identity_enroll(&s_id, s_cfg.device_endpoint, s_cfg.root_ca_pem, s_cfg.claim_code);
         if (err != ESP_OK) {
             return err;
@@ -1082,6 +1121,7 @@ static esp_err_t wake(uint32_t timeout_ms)
     }
     /* An expired certificate cannot connect or renew: recover it first. */
     if (cert_expired()) {
+        yngest_step("recover");
         err = try_recover();
         if (err != ESP_OK) {
             return err;
@@ -1095,6 +1135,7 @@ static esp_err_t wake(uint32_t timeout_ms)
         try_renew("requested by yngest");
     }
     track_reset();
+    yngest_step("connect");
     err = mqtt_connect(deadline);
     if (err == ESP_ERR_NOT_ALLOWED) {
         err = on_refused(deadline);
@@ -1108,11 +1149,15 @@ static esp_err_t wake(uint32_t timeout_ms)
         ESP_LOGI(TAG, "yngest accepts this device again");
         save_refusal();
     }
+    yngest_step("twin");
     err = twin_sync(deadline);
     if (err != ESP_OK) {
         mqtt_close();
+        return err;
     }
-    return err;
+    send_crash_report(deadline);
+    yngest_step("connected");
+    return ESP_OK;
 }
 
 esp_err_t yngest_report(const char *reported_json)
@@ -1195,6 +1240,7 @@ esp_err_t yngest_flush_and_disconnect(uint32_t timeout_ms)
         res = ESP_ERR_INVALID_STATE;
         goto out;
     }
+    yngest_step("send");
     int ids[CONFIG_YNGEST_QUEUE_DEPTH];
     uint32_t n = s_ret.count;
     for (uint32_t i = 0; i < n; i++) {
@@ -1210,6 +1256,7 @@ esp_err_t yngest_flush_and_disconnect(uint32_t timeout_ms)
         ids[i] = publish_tracked("up", msg);
         free(msg);
     }
+    yngest_step("wait for ack");
     wait_acks(deadline);
     /* Keep what was not acknowledged for the next wake, in order. */
     uint32_t kept = 0;
@@ -1231,6 +1278,7 @@ esp_err_t yngest_flush_and_disconnect(uint32_t timeout_ms)
         ESP_LOGI(TAG, "%u readings sent and acknowledged", (unsigned)n);
     }
 out:
+    yngest_step("disconnect");
     if (s_mqtt) {
         mqtt_close();
     }
@@ -1243,9 +1291,11 @@ out:
      * session, and restart into it. Returns only when the install failed; the next wake
      * reports that. */
     if (yngest_ota_planned() && s_enrolled && !cert_expired()) {
+        yngest_step("firmware update");
         yngest_ota_run(s_cfg.device_endpoint, s_cfg.root_ca_pem, s_id.cert_pem, s_id.key_pem, s_cfg.fw_key_pem);
     }
     yngest_ota_forget_plan();
+    yngest_step("sent");
     return res;
 }
 

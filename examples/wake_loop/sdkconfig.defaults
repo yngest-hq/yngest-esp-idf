@@ -7,3 +7,9 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Certificate dates are checked; the SDK sets the clock with SNTP before TLS
 CONFIG_MBEDTLS_HAVE_TIME_DATE=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Crash reports: where the program stopped, kept in the coredump partition until yngest has it. An
+# unread one is never overwritten, so a crash loop does not wear out the flash
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_FLASH_NO_OVERWRITE=y
+CONFIG_ESP_COREDUMP_STACK_SIZE=1792

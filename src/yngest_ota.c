@@ -229,6 +229,7 @@ void yngest_ota_boot(void)
             ESP_LOGW(TAG, "the new firmware in %s did not prove itself, back on %s; that image is not installed again",
                      try_part, run ? run->label : "?");
             trial_clear(try_sha);
+            yngest_crash_rollback();
         }
     }
     esp_ota_img_states_t st;

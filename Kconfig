@@ -77,6 +77,31 @@ menu "yngest"
             A download that breaks off (Wi-Fi, server busy) is tried again on later wakes.
             After this many the device reports update_state failed and waits for a new assign.
 
+    config YNGEST_CRASH_REPORTS
+        bool "Report crashes, hangs and power losses to yngest"
+        default y
+        help
+            After an unexpected reset the device sends one report on its next connection: why it
+            restarted, the last steps before it, the last warnings, and after a crash the backtrace.
+            The backtrace needs a coredump partition and CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH. Warnings
+            and errors your app logs are part of it: do not log secrets.
+
+    config YNGEST_CRASH_STEPS
+        int "Last steps kept"
+        depends on YNGEST_CRASH_REPORTS
+        range 4 64
+        default 16
+        help
+            Each takes 24 bytes of RTC memory.
+
+    config YNGEST_CRASH_LOG_BYTES
+        int "Bytes of the last warnings and errors kept"
+        depends on YNGEST_CRASH_REPORTS
+        range 128 4096
+        default 768
+        help
+            In RTC memory, next to the queue of readings. The chip has 8 KB of it.
+
     config YNGEST_SNTP_SERVER
         string "SNTP server"
         default "pool.ntp.org"

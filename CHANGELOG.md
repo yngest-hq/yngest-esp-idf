@@ -2,7 +2,10 @@
 
 All notable changes to the yngest ESP-IDF component. Versions follow [semantic versioning](https://semver.org). Before 1.0.0 a minor version may change the API.
 
-## Unreleased
+## 0.2.0
+
+- **Crash reports: a device says why it stopped.** After a crash, a watchdog, a hang the wake guard ended, a brown-out, a firmware that rolled back or a power loss, the device sends one report with its next connection: the reset reason, the last steps, the last warnings and errors, and after a crash the cause and backtrace. New: `yngest_step("read sensor")` adds your own steps to the loop in RTC memory, `yngest_before_sleep()` leaves a marker that survives a power loss. Both examples use it. Flash writes are capped, also for a device that crashes all day. The backtrace needs a `coredump` partition and four lines in `sdkconfig.defaults`, see the README. Menuconfig: `YNGEST_CRASH_REPORTS` (on), `YNGEST_CRASH_STEPS`, `YNGEST_CRASH_LOG_BYTES`. Your server must know the crash topic: an older one closes the connection once per try, and the device gives up after three.
+- **Fixed: a recovery without an answer is no refusal.** After two refused connections in a row, only yngest's own refusal of the recovery (HTTP 401 or 403), or a device without a usable recovery key, enters the refused state. A recovery that failed on DNS, the network, TLS, a server error or a rate limit keeps the queued readings and is tried again after the next refusal. Before, any failure dropped the readings and waited an hour. Host tests for the rules in `test/host` (`test/host/run.sh`, needs ESP-IDF for `esp_err.h`).
 
 ## 0.1.2
 

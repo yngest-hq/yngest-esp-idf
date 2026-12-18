@@ -93,6 +93,7 @@ static void sleep_now(void)
         s = refused_wait; /* refused: no point waking before the next try is due */
     }
     ESP_LOGI(TAG, "sleeping for %u s", (unsigned)s);
+    yngest_before_sleep();
     esp_deep_sleep((uint64_t)s * 1000000ULL);
 }
 
@@ -130,6 +131,7 @@ void app_main(void)
         sleep_now();
     }
 
+    yngest_step("wifi"); /* if the device ever crashes, the report shows the last steps */
     if (!wifi_connect(20000)) {
         ESP_LOGW(TAG, "no Wi-Fi, %u readings stay queued", (unsigned)yngest_queued());
         sleep_now();

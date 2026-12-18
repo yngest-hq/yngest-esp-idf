@@ -49,6 +49,7 @@ static bool s_armed;
 static void on_deadline(void *arg)
 {
     s_trips++;
+    yngest_crash_hang();
     uint32_t s = s_interval_s > 0 ? s_interval_s : CONFIG_YNGEST_WAKE_INTERVAL_S;
     esp_rom_printf("\nyngest: still awake at the deadline, the app hangs. Sleeping %u s, then starting over (%u times since power on)\n",
                    (unsigned)s, (unsigned)s_trips);
@@ -71,6 +72,7 @@ esp_err_t yngest_guard_start(uint32_t max_awake_s)
     if (max_awake_s < GUARD_MIN_S || max_awake_s > GUARD_MAX_S) {
         return ESP_ERR_INVALID_ARG;
     }
+    yngest_crash_start();
     if (s_timer == NULL) {
         const esp_timer_create_args_t args = {.callback = on_deadline, .name = "yngest_guard"};
         esp_err_t err = esp_timer_create(&args, &s_timer);

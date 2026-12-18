@@ -40,7 +40,7 @@
 extern "C" {
 #endif
 
-#define YNGEST_SDK_VERSION "0.1.2"
+#define YNGEST_SDK_VERSION "0.2.0"
 
 typedef struct {
     const char *mqtt_endpoint;    /*!< e.g. "mqtts://192.168.1.20:8883". Overridden by the yngest_cfg partition */
@@ -105,6 +105,22 @@ void yngest_guard_stop(void);
 
 /** Wakes the guard ended since power on: above 0 means something hangs. Worth reporting. */
 uint32_t yngest_guard_trips(void);
+
+/**
+ * Note what the program does now, for example "read sensor" (at most 19 characters). The SDK keeps
+ * the last steps in a small loop that survives a crash, every watchdog and deep sleep, and sends
+ * them to yngest with the crash report after an unexpected reset: the newest step is where the
+ * device stopped. The SDK notes its own steps. Costs no flash write, so call it as often as useful, from any task, not
+ * from an interrupt.
+ */
+void yngest_step(const char *name);
+
+/**
+ * Call it right before esp_deep_sleep_start(). It leaves a marker in flash, so that after a power
+ * loss the report says whether the device was awake or asleep, and since when. One small write,
+ * at most about once a minute.
+ */
+void yngest_before_sleep(void);
 
 /** True when the certificate is inside its renewal window. yngest_wake() then renews it by itself. */
 bool yngest_cert_renewal_due(void);

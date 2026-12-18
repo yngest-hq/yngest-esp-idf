@@ -786,6 +786,8 @@ esp_err_t yngest_identity_recover(yngest_identity_t *id, const char *device_endp
             err = ESP_ERR_INVALID_STATE;
         } else if (status == 429) {
             err = ESP_ERR_NOT_ALLOWED;
+        } else if (status == 401 || status == 403) {
+            err = YNGEST_ERR_RECOVERY_REFUSED; /* yngest's verdict, unlike a 5xx or no answer */
         }
         goto out;
     }

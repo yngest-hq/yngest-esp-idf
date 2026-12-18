@@ -28,6 +28,13 @@ menu "led_twin example"
         int "How long to blink before sleeping, in milliseconds"
         default 3000
 
+    config LED_TWIN_CRASH_TEST
+        bool "Crash on purpose on the third wake, to try crash reports"
+        default n
+        help
+            Only for a try on the desk: the board crashes on every third wake after a reset, and the
+            next connection brings the report. At most 8 of them are stored a day.
+
     config LED_TWIN_WIFI_SSID
         string "Wi-Fi SSID (fallback)"
         default ""

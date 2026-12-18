@@ -26,7 +26,9 @@ The full wake loop, because a device keeps what its first firmware does:
 | `Kconfig` | Fallback endpoints and claim code, wake interval, queue size, backoff, SNTP, firmware updates |
 | `src/yngest_identity.c` | Key on the chip, CSR, enrolment, identity in NVS |
 | `src/yngest_guard.c` | Wake guard: ends a wake that hangs with deep sleep, the RTC watchdog behind it |
+| `src/yngest_crash.c` | Crash reports: loop of last steps and warnings in RTC memory, core dump summary, power marker, the report in NVS until acknowledged (namespace `yngest_crash`) |
 | `src/yngest_ota.c` | Firmware updates: plan from `desired.firmware`, signature check with `fw_key`, download into the passive slot, trial and rollback, failed and rolled-back images remembered in NVS (namespace `yngest_ota`) |
+| `test/host` | Host tests of the plain C parts (`yngest_refusal.c`): `docker run --rm -v "$PWD":/c -w /c espressif/idf:v5.5 test/host/run.sh` |
 | `examples/wake_loop` | Sleeping sensor, the reference example. Reads its provisioning from the `yngest_cfg` NVS partition, so one build runs on any board |
 | `idf_component.yml` | Registry manifest |
 
@@ -46,5 +48,6 @@ CI builds the example for all seven Wi-Fi targets and uploads the binaries, so a
 - Never disable certificate validity checks to make a connection work.
 - Never switch to a firmware image before its signature (with `fw_key`), size, SHA-256 and embedded version are checked. A new image is marked valid only after a twin answer.
 - Never hold a lock while calling the MQTT client: it calls the event handler with its own lock held, and the two wait for each other for good.
+- No flash write per step, and a cap on every write a crash causes: a crash loop must not wear out the flash.
 - Every wait has a limit, and both examples start the wake guard first.
 - Every public function has a one-line plain-language comment saying why it exists.

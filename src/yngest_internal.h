@@ -11,6 +11,11 @@
 #include <time.h>
 #include "esp_err.h"
 
+/* yngest refused a recovery request (HTTP 401 or 403): the device is revoked or its recovery
+ * key is not the one yngest knows. Only yngest_identity_recover() returns it, and the HTTP stack
+ * never returns it from a connection or a request. */
+#define YNGEST_ERR_RECOVERY_REFUSED ESP_ERR_NOT_SUPPORTED
+
 /* Earliest plausible wall clock: 2026-01-01T00:00:00Z. Earlier means the clock is not set. */
 #define YNGEST_MIN_VALID_TIME 1767225600LL
 
@@ -39,8 +44,11 @@ esp_err_t yngest_recovery_key_ensure(void);
 /* After the certificate expired: a new key and certificate, the request signed with the
  * recovery key, without a client certificate. ESP_ERR_INVALID_STATE when the server says the
  * certificate is still valid, ESP_ERR_NOT_ALLOWED after three recoveries in 24 hours
- * (*retry_after_s says when to try again). On success id holds the new key and certificate,
- * already stored in NVS; on failure id is unchanged. */
+ * (*retry_after_s says when to try again), YNGEST_ERR_RECOVERY_REFUSED when yngest refuses the
+ * recovery itself (HTTP 401 or 403), ESP_ERR_NOT_FOUND when the device has no usable recovery
+ * key. Any other error means yngest's answer never arrived (DNS, network, TLS, a server error).
+ * On success id holds the new key and certificate, already stored in NVS; on failure id is
+ * unchanged. */
 esp_err_t yngest_identity_recover(yngest_identity_t *id, const char *device_endpoint, const char *root_pem, uint32_t *retry_after_s);
 void yngest_identity_free(yngest_identity_t *id);
 
@@ -86,6 +94,10 @@ uint32_t yngest_refused_backoff_s(uint32_t level);
 yngest_refusal_step_t yngest_refusal_on_refused(yngest_refusal_t *r, int64_t now, uint32_t cfg_hash, uint32_t rnd);
 /* The recovery did not help: enter the refused state. */
 void yngest_refusal_enter(yngest_refusal_t *r, int64_t now, uint32_t cfg_hash, uint32_t rnd);
+/* The recovery after a second refusal failed with err. Enters the refused state and returns true
+ * only when yngest refused the recovery (YNGEST_ERR_RECOVERY_REFUSED) or the device has no usable
+ * recovery key (ESP_ERR_NOT_FOUND); otherwise frees the recovery attempt for the next refusal. */
+bool yngest_refusal_on_recover_failed(yngest_refusal_t *r, esp_err_t err, int64_t now, uint32_t cfg_hash, uint32_t rnd);
 /* The recovery gave the device a new certificate. */
 void yngest_refusal_on_recovered(yngest_refusal_t *r);
 /* A connection was accepted: everything is forgotten. True when something changed. */
@@ -104,6 +116,23 @@ void yngest_guard_extend(uint32_t seconds);
 /* How long the device sleeps when the guard ends a wake: the last wake interval, 0 keeps it. Kept
  * over deep sleep, so a hang before yngest_init() sleeps that long too. */
 void yngest_guard_interval(uint32_t seconds);
+
+/* ---------- crash reports (yngest_crash.c) ---------- */
+
+/* Once per boot, before anything overwrites what the last wake left: called by whatever runs
+ * first. Needs no NVS. */
+void yngest_crash_start(void);
+/* At init, with NVS: turn an unexpected reset into a report that waits in NVS. */
+void yngest_crash_boot(void);
+/* The wake guard is about to end a wake that hangs. Takes no lock. */
+void yngest_crash_hang(void);
+/* The bootloader or the SDK went back from a new image: the report says so. Before
+ * yngest_crash_boot(). */
+void yngest_crash_rollback(void);
+/* The waiting report as one JSON message, NULL for none. The caller frees it, and calls
+ * yngest_crash_sent() once yngest acknowledged it. */
+char *yngest_crash_take(void);
+void yngest_crash_sent(void);
 
 /* ---------- firmware updates (yngest_ota.c) ---------- */
 

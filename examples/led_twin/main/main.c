@@ -378,6 +378,7 @@ static void sleep_now(void)
     }
 #endif
     ESP_LOGI(TAG, "LED %s, sleeping for %u s (press BOOT to wake now)", LED_NAMES[s_led], (unsigned)s);
+    yngest_before_sleep();
     esp_deep_sleep_start();
 }
 
@@ -435,6 +436,7 @@ void app_main(void)
         sleep_now();
     }
 
+    yngest_step("wifi"); /* if the board ever crashes, the report shows the last steps */
     if (!wifi_connect(20000)) {
         ESP_LOGW(TAG, "no Wi-Fi, %u readings stay queued", (unsigned)yngest_queued());
         sleep_now();
@@ -463,6 +465,13 @@ void app_main(void)
     } else if (!yngest_refused()) {
         ESP_LOGW(TAG, "wake failed (%s), %u readings stay queued for the next wake", esp_err_to_name(err), (unsigned)yngest_queued());
     }
+#if CONFIG_LED_TWIN_CRASH_TEST
+    if (s_wakes == 3) {
+        yngest_step("crash test");
+        ESP_LOGE(TAG, "crash test: writing to a bad address");
+        *(volatile int *)4 = 1;
+    }
+#endif
     esp_wifi_stop();
     sleep_now();
 }
